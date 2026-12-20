@@ -260,7 +260,8 @@ project-final/
 │   └── 30-apps.yaml
 └── docs/
     ├── presentation.md          # talking points for the college presentation
-    └── aws-deployment.md        # OPTIONAL AWS outline (no account needed)
+    ├── aws-deployment.md        # OPTIONAL AWS outline (no account needed)
+    └── azure-deployment.md      # deploy on an Azure VM with a domain and HTTPS (step by step)
 ```
 
 **Versions used:** Python 3.12 (containers), FastAPI 0.115.6, Uvicorn 0.32.1, Pydantic 2.10.3,
@@ -474,6 +475,14 @@ thresholds, e.g. *"email me if Memory usage on docker-host is above 60 % for 2 m
 - The page shows each rule's state (Normal / Firing on which server since when) and its last email.
 - State is stored per rule and server in `alert_rule_state`. Editing a rule resets its state.
 
+### Put it online (Azure VM, your own domain, HTTPS)
+
+[docs/azure-deployment.md](docs/azure-deployment.md) deploys the same stack on one Azure for
+Students VM: a free `*.cloudapp.azure.com` name (or your own domain), automatic HTTPS through
+Caddy (`docker-compose.prod.yml`, `deploy/Caddyfile`), and only ports 80/443 public.
+`bash deploy/make-prod-env.sh <domain> <email>` writes the production `.env` with new random
+secrets. Not needed for the local demo.
+
 ### Optional extras (Grafana + cAdvisor)
 
 ```bash
@@ -664,7 +673,7 @@ cd frontend  && npm ci && npm run build
 4. Per-server thresholds, and server groups/tags.
 5. Server-Sent Events for live dashboard updates instead of polling.
 6. Container metrics from cAdvisor as additional event types.
-7. Deploy to AWS following `docs/aws-deployment.md`, or to minikube with `k8s/`.
+7. Deploy to Azure following `docs/azure-deployment.md`, to AWS following `docs/aws-deployment.md`, or to minikube with `k8s/`.
 
 ## Troubleshooting
 

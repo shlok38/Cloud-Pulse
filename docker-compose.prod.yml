@@ -1,0 +1,30 @@
+# Production add-on for a public server (e.g. an Azure VM). Used together with docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# deploy/make-prod-env.sh sets COMPOSE_FILE in .env, so a plain `docker compose up -d` does the same.
+#
+# Adds Caddy as the only public entrance: it serves https://$DOMAIN, gets and renews the
+# HTTPS certificate from Let's Encrypt automatically, and forwards everything to the
+# frontend container (nginx), which forwards /api to the backend as before.
+# The other services' ports are bound to 127.0.0.1 by the production .env, so only
+# ports 80 and 443 are reachable from the internet.
+
+services:
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env, e.g. cloudpulse-demo.centralindia.cloudapp.azure.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data        # certificates (keep this volume, or Let's Encrypt limits may hit)
+      - caddy-config:/config
+    depends_on:
+      - frontend
+
+volumes:
+  caddy-data:
+  caddy-config:
