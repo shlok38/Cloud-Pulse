@@ -141,3 +141,18 @@ CREATE TABLE IF NOT EXISTS service_status (
     last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
     info      JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+-- ---------- Monitored hosts (servers) ----------
+-- Each row is one Node Exporter that Prometheus scrapes. The backend writes the non-built-in
+-- rows to a targets file that Prometheus reads (file_sd_configs), so adding a server in the
+-- website starts monitoring it without restarting anything.
+CREATE TABLE IF NOT EXISTS hosts (
+    id         BIGSERIAL PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,              -- becomes the `host` label and metrics.host
+    address    TEXT NOT NULL UNIQUE,              -- host:port of the Node Exporter
+    builtin    BOOLEAN NOT NULL DEFAULT FALSE,    -- defined in prometheus.yml, cannot be removed
+    created_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO hosts (name, address, builtin) VALUES ('docker-host', 'node-exporter:9100', TRUE)
+ON CONFLICT DO NOTHING;

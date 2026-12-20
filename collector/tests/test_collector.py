@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from collector import METRIC_UNITS, SimulatedSource, build_events, parse_query_result
+from collector import METRIC_UNITS, SimulatedSource, build_events, parse_query_result, parse_values_by_host
 
 
 def vector(value):
@@ -58,3 +58,26 @@ def test_simulated_values_stay_in_range():
         assert values["network_bytes_per_sec"] > 0
     events = build_events(src.read(), host="h", source=src.source)
     assert all(e["source"] == "simulated" for e in events)
+
+
+def test_parse_values_by_host():
+    payload = {"status": "success", "data": {"resultType": "vector", "result": [
+        {"metric": {"host": "docker-host"}, "value": [1700000000, "12.5"]},
+        {"metric": {"host": "web-1"}, "value": [1700000000, "80"]},
+        {"metric": {}, "value": [1700000000, "5"]},                      # no host label -> skipped
+        {"metric": {"host": "bad"}, "value": [1700000000, "NaN"]},       # not finite -> skipped
+    ]}}
+    assert parse_values_by_host(payload) == {"docker-host": 12.5, "web-1": 80.0}
+
+
+def test_parse_values_by_host_errors_give_empty():
+    assert parse_values_by_host({"status": "error"}) == {}
+    scalar = {"status": "success", "data": {"resultType": "scalar", "result": [1, "2"]}}
+    assert parse_values_by_host(scalar) == {}
+    assert parse_values_by_host(None) == {}
+
+
+def test_simulated_source_reports_one_named_host():
+    src = SimulatedSource(seed=2, host="lab-pc")
+    hosts = src.read_hosts()
+    assert list(hosts) == ["lab-pc"] and "cpu_percent" in hosts["lab-pc"]

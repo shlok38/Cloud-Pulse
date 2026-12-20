@@ -241,31 +241,33 @@ class Database:
                 """
             ).fetchall()
 
-    def history(self, metric: str, minutes: int, limit: int) -> list[dict]:
+    def history(self, metric: str, minutes: int, limit: int, host: str | None = None) -> list[dict]:
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             return conn.execute(
                 """
                 SELECT host, value, unit, source, collected_at FROM (
                     SELECT host, value, unit, source, collected_at
                     FROM metrics
-                    WHERE metric = %s AND collected_at >= now() - make_interval(mins => %s)
+                    WHERE metric = %(metric)s AND collected_at >= now() - make_interval(mins => %(minutes)s)
+                      AND (%(host)s::text IS NULL OR host = %(host)s)
                     ORDER BY collected_at DESC
-                    LIMIT %s
+                    LIMIT %(limit)s
                 ) recent
                 ORDER BY collected_at ASC
                 """,
-                (metric, minutes, limit),
+                {"metric": metric, "minutes": minutes, "limit": limit, "host": host},
             ).fetchall()
 
-    def list_alerts(self, status: str, limit: int) -> list[dict]:
+    def list_alerts(self, status: str, limit: int, host: str | None = None) -> list[dict]:
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
-            if status == "all":
-                return conn.execute(
-                    "SELECT * FROM alerts ORDER BY triggered_at DESC, id DESC LIMIT %s", (limit,)
-                ).fetchall()
             return conn.execute(
-                "SELECT * FROM alerts WHERE status = %s ORDER BY triggered_at DESC, id DESC LIMIT %s",
-                (status, limit),
+                """
+                SELECT * FROM alerts
+                WHERE (%(status)s = 'all' OR status = %(status)s)
+                  AND (%(host)s::text IS NULL OR host = %(host)s)
+                ORDER BY triggered_at DESC, id DESC LIMIT %(limit)s
+                """,
+                {"status": status, "host": host, "limit": limit},
             ).fetchall()
 
     def get_thresholds(self) -> list[dict]:
@@ -496,6 +498,52 @@ class Database:
                 """
             ).fetchone()
             return dict(row)
+
+    # ---------- monitored hosts ----------
+
+    def list_hosts(self) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT h.id, h.name, h.address, h.builtin, h.created_by, h.created_at,
+                       (SELECT max(collected_at) FROM metrics m WHERE m.host = h.name) AS last_metric_at
+                FROM hosts h ORDER BY h.builtin DESC, h.name
+                """
+            ).fetchall()
+
+    def add_host(self, name: str, address: str, created_by: str) -> dict | None:
+        """Returns the new host, or None if the name or address is already used."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                INSERT INTO hosts (name, address, created_by) VALUES (%s, %s, %s)
+                ON CONFLICT DO NOTHING
+                RETURNING id, name, address, builtin, created_by, created_at
+                """,
+                (name, address, created_by),
+            ).fetchone()
+
+    def get_host(self, name: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                "SELECT id, name, address, builtin FROM hosts WHERE name = %s", (name,)
+            ).fetchone()
+
+    def delete_host(self, name: str) -> bool:
+        """Remove a (non-built-in) host and resolve its active alerts. Metric history is kept."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute("DELETE FROM hosts WHERE name = %s AND NOT builtin RETURNING id",
+                               (name,)).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                """
+                UPDATE alerts SET status = 'resolved', resolved_at = now()
+                WHERE host = %s AND status = 'active'
+                """,
+                (name,),
+            )
+            return True
 
     # ---------- audit log ----------
 

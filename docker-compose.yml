@@ -63,6 +63,8 @@ services:
     image: prom/prometheus:v2.55.1
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Servers added in the website; written by the backend, read by Prometheus.
+      - prom-targets:/etc/prometheus/targets:ro
     ports:
       - "${PROMETHEUS_PORT:-9090}:9090"
     depends_on:
@@ -100,6 +102,8 @@ services:
       KAFKA_ALERTS_TOPIC: ${KAFKA_ALERTS_TOPIC:-cloudpulse.alerts}
       NOTIFIER_CONSUMER_GROUP: ${NOTIFIER_CONSUMER_GROUP:-cloudpulse-notifier}
       ALERT_CONFIRM_COUNT: ${ALERT_CONFIRM_COUNT:-3}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      PROMETHEUS_TARGETS_FILE: /prometheus-targets/hosts.json
       STALE_AFTER_SECONDS: ${STALE_AFTER_SECONDS:-60}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
@@ -118,6 +122,8 @@ services:
       SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_FROM: ${SMTP_FROM:-CloudPulse Alerts <alerts@cloudpulse.local>}
       NOTIFY_COOLDOWN_MINUTES: ${NOTIFY_COOLDOWN_MINUTES:-15}
+    volumes:
+      - prom-targets:/prometheus-targets
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:
@@ -182,6 +188,18 @@ services:
     restart: unless-stopped
 
   # ---------------- Optional extras (docker compose --profile extras up) ----------------
+  node-exporter-2:
+    # Optional "second server" for demonstrating Admin -> Servers on one laptop:
+    #   docker compose --profile demo-host up -d   then add  demo-server / node-exporter-2:9100
+    # It runs in the same Docker VM, so CPU and memory match docker-host. It proves the
+    # add-a-server flow, not monitoring of a different machine.
+    image: prom/node-exporter:v1.8.2
+    profiles: ["demo-host"]
+    command:
+      # Same as node-exporter above: include "overlay" so mountpoint "/" (disk) is reported.
+      - "--collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs)$"
+    restart: unless-stopped
+
 
   cadvisor:
     # Per-container metrics. Works on Linux; on Docker Desktop it may show limited data.
@@ -215,3 +233,4 @@ services:
 
 volumes:
   pgdata:
+  prom-targets:

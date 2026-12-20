@@ -46,6 +46,14 @@ database and Kafka. Demo: stop the notifier, trigger an alert, start the notifie
 email still arrives, because Kafka kept the event and the notifier's consumer group
 remembers where it stopped.
 
+## 5b. Monitoring several servers
+Admins add a server in the website (name + Node Exporter address). The backend saves it and
+rewrites a small JSON "targets file" that Prometheus watches, so Prometheus starts scraping the
+new machine within seconds, with no restart and no code change. Every target carries a `host`
+label, and the collector's PromQL queries group `by (host)`, so one query returns a value for
+every server. Each value becomes a Kafka event keyed by host, and the dashboard gets a tab per
+server. Thresholds are shared by all servers.
+
 ## 6. Accounts and roles
 Visitors see a public landing page and can sign up. Signed-in users view the dashboard; admins
 also manage users, change thresholds, and read an audit log. Passwords are bcrypt-hashed,
@@ -69,7 +77,7 @@ environment variables, automated tests, GitHub Actions CI with an end-to-end smo
 and optional Kubernetes manifests plus an AWS deployment outline.
 
 ## 8. Honest limitations
-Single host (Docker's VM on Windows/macOS), single-broker Kafka, basic accounts (no password reset or 2FA), email as
+Docker's VM as the built-in host on Windows/macOS, extra servers need Node Exporter (no Windows), single-broker Kafka, basic accounts (no password reset or 2FA), email as
 the only notification channel, no data retention, a narrow network metric in the Compose demo, and possible
 alert flapping. It is a demonstration, not production monitoring.
 
@@ -95,3 +103,6 @@ data retention, and live updates via Server-Sent Events.
   the alert, so the relay always finds it later.
 - *Can an email be sent twice?* Kafka delivers at least once, so the notifier may see the same
   event again after a crash. A unique index on (user, alert) turns the repeat into a no-op.
+- *How does Prometheus learn about a server added in the website?* File-based service discovery
+  (`file_sd_configs`): the backend writes the list of servers to a JSON file on a volume shared
+  with Prometheus, which re-reads it every 10 seconds.

@@ -1,0 +1,69 @@
+"""Monitored servers: the Prometheus targets file and Prometheus scrape health.
+
+Adding a server = one row in the `hosts` table + one entry in a JSON targets file that
+Prometheus watches (file_sd_configs in prometheus/prometheus.yml). Prometheus re-reads the
+file every 10 s, scrapes the new Node Exporter with label host=<name>, and the collector's
+`... by (host)` queries pick it up automatically. Nothing needs to restart.
+"""
+
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+
+import requests
+
+log = logging.getLogger("cloudpulse.hosts")
+
+
+def targets_document(hosts: list[dict]) -> list[dict]:
+    """Prometheus file_sd format. Built-in hosts are already in prometheus.yml, so skip them."""
+    return [{"targets": [h["address"]], "labels": {"host": h["name"]}}
+            for h in sorted(hosts, key=lambda h: h["name"]) if not h.get("builtin")]
+
+
+def write_targets_file(path: str, hosts: list[dict]) -> bool:
+    """Atomically replace the targets file (Prometheus never sees a half-written file)."""
+    if not path:
+        return False
+    target = Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".hosts-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(targets_document(hosts), fh, indent=2)
+        os.chmod(tmp, 0o644)  # Prometheus runs as a different user and must be able to read it
+        os.replace(tmp, target)
+        return True
+    except OSError as exc:
+        log.error("Could not write Prometheus targets file %s: %s", path, exc)
+        return False
+
+
+def fetch_scrape_health(prometheus_url: str, timeout: float = 2.0) -> dict[str, dict]:
+    """{host: {"health": "up"|"down"|"unknown", "last_error": str|None, "last_scrape": iso}}.
+
+    Best effort: returns {} if Prometheus can't be reached, so the hosts page still works.
+    """
+    if not prometheus_url:
+        return {}
+    try:
+        resp = requests.get(f"{prometheus_url.rstrip('/')}/api/v1/targets", params={"state": "active"},
+                            timeout=timeout)
+        resp.raise_for_status()
+        targets = resp.json().get("data", {}).get("activeTargets", [])
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Could not read Prometheus targets: %s", exc)
+        return {}
+    health: dict[str, dict] = {}
+    for t in targets:
+        labels = t.get("labels") or {}
+        if labels.get("job") != "node" or not labels.get("host"):
+            continue
+        health[labels["host"]] = {
+            "health": t.get("health", "unknown"),
+            "last_error": t.get("lastError") or None,
+            "last_scrape": t.get("lastScrape"),
+        }
+    return health

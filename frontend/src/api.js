@@ -57,10 +57,13 @@ export const api = {
 
   // monitoring
   health: () => request("/api/health"),
-  status: () => request("/api/status"),
-  history: (metric, minutes = 30) =>
-    request(`/api/metrics/history?metric=${encodeURIComponent(metric)}&minutes=${minutes}`),
-  alerts: (status = "all", limit = 20) => request(`/api/alerts?status=${status}&limit=${limit}`),
+  status: (host) => request(`/api/status${host ? `?host=${encodeURIComponent(host)}` : ""}`),
+  history: (metric, minutes = 30, host) =>
+    request(`/api/metrics/history?metric=${encodeURIComponent(metric)}&minutes=${minutes}` +
+      (host ? `&host=${encodeURIComponent(host)}` : "")),
+  alerts: (status = "all", limit = 20, host) =>
+    request(`/api/alerts?status=${status}&limit=${limit}${host ? `&host=${encodeURIComponent(host)}` : ""}`),
+  hosts: () => request("/api/hosts"),
   thresholds: () => request("/api/thresholds"),
   updateThreshold: (metric, warning, critical) =>
     request(`/api/thresholds/${encodeURIComponent(metric)}`, json("PUT", { warning, critical })),
@@ -71,4 +74,6 @@ export const api = {
   deleteUser: (id) => request(`/api/admin/users/${id}`, { method: "DELETE" }),
   audit: (limit = 100) => request(`/api/admin/audit?limit=${limit}`),
   system: () => request("/api/admin/system"),
+  addHost: (name, address) => request("/api/admin/hosts", json("POST", { name, address })),
+  removeHost: (name) => request(`/api/admin/hosts/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

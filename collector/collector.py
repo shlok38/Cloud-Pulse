@@ -1,12 +1,13 @@
 """CloudPulse collector.
 
 Every COLLECT_INTERVAL_SECONDS it:
-  1. asks Prometheus for four host metrics (from Node Exporter), or generates
+  1. asks Prometheus for four metrics for EVERY monitored host (Node Exporter targets,
+     grouped by their `host` label), or generates
      random values when COLLECTOR_MODE=simulated,
   2. turns each value into a normalized JSON "metric event",
   3. publishes the events to the Kafka topic KAFKA_TOPIC (key = host name).
 
-The pure functions (parse_query_result, build_events, SimulatedSource) have no
+The pure functions (parse_values_by_host, build_events, SimulatedSource) have no
 network access so they can be unit-tested.
 """
 
@@ -37,20 +38,22 @@ METRIC_UNITS: dict[str, str] = {
     "network_bytes_per_sec": "bytes_per_second",
 }
 
-# PromQL queries. Each returns a single number for the host scraped by job="node".
+# PromQL queries. Each returns ONE number PER MONITORED HOST: every Node Exporter target of
+# job="node" carries a `host` label (set in prometheus.yml, or in the targets file the backend
+# writes when an admin adds a server), and the queries group by it.
 QUERIES: dict[str, str] = {
-    "cpu_percent": '100 * (1 - avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[1m])))',
+    "cpu_percent": '100 * (1 - avg by (host) (rate(node_cpu_seconds_total{job="node",mode="idle"}[1m])))',
     "memory_percent": (
-        '100 * (1 - sum(node_memory_MemAvailable_bytes{job="node"})'
-        ' / sum(node_memory_MemTotal_bytes{job="node"}))'
+        '100 * (1 - sum by (host) (node_memory_MemAvailable_bytes{job="node"})'
+        ' / sum by (host) (node_memory_MemTotal_bytes{job="node"}))'
     ),
     "disk_percent": (
-        '100 * (1 - sum(node_filesystem_avail_bytes{job="node",mountpoint="/"})'
-        ' / sum(node_filesystem_size_bytes{job="node",mountpoint="/"}))'
+        '100 * (1 - sum by (host) (node_filesystem_avail_bytes{job="node",mountpoint="/"})'
+        ' / sum by (host) (node_filesystem_size_bytes{job="node",mountpoint="/"}))'
     ),
     "network_bytes_per_sec": (
-        'sum(rate(node_network_receive_bytes_total{job="node",device!="lo"}[1m]))'
-        ' + sum(rate(node_network_transmit_bytes_total{job="node",device!="lo"}[1m]))'
+        'sum by (host) (rate(node_network_receive_bytes_total{job="node",device!="lo"}[1m]))'
+        ' + sum by (host) (rate(node_network_transmit_bytes_total{job="node",device!="lo"}[1m]))'
     ),
 }
 
@@ -75,6 +78,28 @@ def parse_query_result(payload: dict) -> float | None:
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
+
+
+def parse_values_by_host(payload: dict) -> dict[str, float]:
+    """Extract {host: value} from a Prometheus vector response grouped `by (host)`.
+
+    Series without a host label, and values that are not finite numbers, are skipped.
+    """
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        return {}
+    data = payload.get("data") or {}
+    if data.get("resultType") != "vector" or not isinstance(data.get("result"), list):
+        return {}
+    values: dict[str, float] = {}
+    for series in data["result"]:
+        host = (series.get("metric") or {}).get("host")
+        try:
+            value = float((series.get("value") or [None, None])[1])
+        except (TypeError, ValueError):
+            continue
+        if host and math.isfinite(value):
+            values[host] = value
+    return values
 
 
 def build_events(values: dict[str, float | None], host: str, source: str,
@@ -109,20 +134,22 @@ class PrometheusSource:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def read(self) -> dict[str, float | None]:
-        values: dict[str, float | None] = {}
+    def read_hosts(self) -> dict[str, dict[str, float | None]]:
+        """Return {host: {metric: value}} for every host Prometheus currently has data for."""
+        by_metric: dict[str, dict[str, float]] = {}
         for metric, query in QUERIES.items():
             try:
                 resp = requests.get(f"{self.base_url}/api/v1/query", params={"query": query},
                                     timeout=self.timeout)
                 resp.raise_for_status()
-                values[metric] = parse_query_result(resp.json())
+                by_metric[metric] = parse_values_by_host(resp.json())
             except (requests.RequestException, ValueError) as exc:
                 log.warning("Prometheus query for %s failed: %s", metric, exc)
-                values[metric] = None
-            if values[metric] is None:
-                log.warning("No value for %s this cycle (Prometheus down or metric missing)", metric)
-        return values
+                by_metric[metric] = {}
+        hosts = sorted({h for values in by_metric.values() for h in values})
+        if not hosts:
+            log.warning("No host metrics this cycle (Prometheus down or no Node Exporter reachable)")
+        return {h: {metric: by_metric[metric].get(h) for metric in QUERIES} for h in hosts}
 
 
 class SimulatedSource:
@@ -130,10 +157,14 @@ class SimulatedSource:
 
     source = "simulated"
 
-    def __init__(self, seed: int | None = None):
+    def __init__(self, seed: int | None = None, host: str = "simulated-host"):
+        self.host = host
         self.rng = random.Random(seed)
         self.state = {"cpu_percent": 30.0, "memory_percent": 55.0, "disk_percent": 62.0,
                       "network_bytes_per_sec": 2_000_000.0}
+
+    def read_hosts(self) -> dict[str, dict[str, float | None]]:
+        return {self.host: self.read()}
 
     def read(self) -> dict[str, float | None]:
         s = self.state
@@ -171,12 +202,12 @@ def ensure_topic(bootstrap: str, topic: str, stop: dict) -> None:
 def main() -> None:
     bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
     topic = os.getenv("KAFKA_TOPIC", "cloudpulse.metrics")
-    host = os.getenv("MONITORED_HOST", "docker-host")
+    host = os.getenv("MONITORED_HOST", "docker-host")  # only used in simulated mode
     mode = os.getenv("COLLECTOR_MODE", "prometheus").strip().lower()
     interval = max(float(os.getenv("COLLECT_INTERVAL_SECONDS", "10")), 1.0)
 
     if mode == "simulated":
-        source = SimulatedSource()
+        source = SimulatedSource(host=host)
         log.warning("COLLECTOR_MODE=simulated: values are RANDOM DEMO DATA, not real metrics")
     elif mode == "prometheus":
         source = PrometheusSource(os.getenv("PROMETHEUS_URL", "http://prometheus:9090"))
@@ -207,10 +238,11 @@ def main() -> None:
     log.info("Collecting every %ss from %s, publishing to topic '%s'", interval, source.source, topic)
     while not stop["flag"]:
         started = time.monotonic()
-        events = build_events(source.read(), host=host, source=source.source)
+        events = [event for h, values in source.read_hosts().items()
+                  for event in build_events(values, host=h, source=source.source)]
         for event in events:
             try:
-                producer.produce(topic, key=host, value=json.dumps(event), on_delivery=on_delivery)
+                producer.produce(topic, key=event["host"], value=json.dumps(event), on_delivery=on_delivery)
             except BufferError:
                 log.warning("Producer queue full; dropping event %s", event["metric"])
             producer.poll(0)
@@ -219,7 +251,7 @@ def main() -> None:
             log.warning("%d events still waiting for Kafka (broker unavailable?)", remaining)
         else:
             log.info("Published %d events: %s", len(events),
-                     ", ".join(f"{e['metric']}={e['value']}" for e in events) or "none")
+                     ", ".join(f"{e['host']}/{e['metric']}={e['value']}" for e in events) or "none")
         sleep_for = interval - (time.monotonic() - started)
         while sleep_for > 0 and not stop["flag"]:
             time.sleep(min(sleep_for, 0.5))

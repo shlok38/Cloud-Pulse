@@ -2,6 +2,7 @@ import { Navigate, Outlet, Route, Routes } from "react-router-dom";
 import ProtectedRoute, { GuestOnly } from "./auth/ProtectedRoute.jsx";
 import AppLayout from "./layouts/AppLayout.jsx";
 import Audit from "./pages/admin/Audit.jsx";
+import Hosts from "./pages/admin/Hosts.jsx";
 import System from "./pages/admin/System.jsx";
 import Thresholds from "./pages/admin/Thresholds.jsx";
 import Users from "./pages/admin/Users.jsx";
@@ -31,6 +32,7 @@ export default function App() {
         <Route path="/admin" element={<ProtectedRoute adminOnly><Outlet /></ProtectedRoute>}>
           <Route index element={<Navigate to="/admin/users" replace />} />
           <Route path="users" element={<Users />} />
+          <Route path="hosts" element={<Hosts />} />
           <Route path="thresholds" element={<Thresholds />} />
           <Route path="audit" element={<Audit />} />
           <Route path="system" element={<System />} />

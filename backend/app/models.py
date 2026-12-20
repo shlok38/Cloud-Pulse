@@ -150,3 +150,40 @@ def validate_threshold_for_metric(metric: str, update: ThresholdUpdate) -> None:
         raise ValueError(f"unknown metric '{metric}'")
     if METRIC_UNITS[metric] == "percent" and update.critical > 100:
         raise ValueError("percent thresholds must be between 0 and 100")
+
+
+# ---------- monitored hosts ----------
+
+HOST_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+class HostCreate(BaseModel):
+    """A server to monitor: a display name and the address of its Node Exporter."""
+
+    name: str = Field(..., description="Short name, e.g. web-1 (lowercase letters, digits, hyphens)")
+    address: str = Field(..., description="Node Exporter host:port, e.g. 192.168.1.20:9100")
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not HOST_NAME_RE.match(value):
+            raise ValueError("name must be 1-32 characters: lowercase letters, digits and hyphens, "
+                             "not starting or ending with a hyphen (e.g. web-1)")
+        return value
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: str) -> str:
+        value = value.strip().lower()
+        if "://" in value or "/" in value:
+            raise ValueError("enter only host:port, without http:// or a path (e.g. 192.168.1.20:9100)")
+        host, sep, port = value.rpartition(":")
+        if not sep or not host:
+            raise ValueError("address must include the port, e.g. 192.168.1.20:9100 (Node Exporter uses 9100)")
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError("port must be a number from 1 to 65535")
+        if len(host) > 253 or not HOSTNAME_RE.match(host):
+            raise ValueError("host must be an IPv4 address or a hostname, e.g. 192.168.1.20 or server1.local")
+        return f"{host}:{int(port)}"

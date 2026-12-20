@@ -15,6 +15,8 @@ const ACTION_LABELS = {
   user_updated: "User updated",
   user_deleted: "User deleted",
   threshold_updated: "Threshold changed",
+  host_added: "Server added",
+  host_removed: "Server removed",
 };
 
 export default function Audit() {

@@ -73,6 +73,18 @@ wait_for "alert topic cloudpulse.alerts exists (created by the backend's publish
 notifier_up() { curl -fsS "${AUTH[@]}" "$API/api/admin/system" | grep -q '"worker":{"running":true'; }
 wait_for "notifier service is running (heartbeat seen by the backend)" notifier_up
 
+echo "4b) Adding and removing a server"
+[ "$(code_of "${AUTH[@]}" -X POST "$API/api/admin/hosts" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-bad","address":"http://nope"}')" = "422" ] \
+  && pass "invalid server address rejected (422)" || fail "invalid server address was accepted"
+[ "$(code_of "${AUTH[@]}" -X POST "$API/api/admin/hosts" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-host","address":"smoke-host.invalid:9100"}')" = "201" ] \
+  && pass "admin added a server" || fail "could not add a server"
+in_prometheus() { curl -fsS "http://localhost:${PROMETHEUS_PORT:-9090}/api/v1/targets" | grep -q 'smoke-host.invalid:9100'; }
+wait_for "Prometheus picked up the new server from the targets file" in_prometheus
+[ "$(code_of "${AUTH[@]}" -X DELETE "$API/api/admin/hosts/smoke-host")" = "200" ] \
+  && pass "admin removed the server" || fail "could not remove the server"
+
 echo "5) PostgreSQL has rows"
 ROWS=$(docker compose exec -T postgres psql -U "${POSTGRES_USER:-cloudpulse}" -d "${POSTGRES_DB:-cloudpulse}" \
   -tAc "SELECT count(*) FROM metrics")

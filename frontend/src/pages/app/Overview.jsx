@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../api.js";
 import { useAuth } from "../../auth/AuthContext.jsx";
@@ -10,18 +10,53 @@ import { METRIC_ORDER, formatTime } from "../../format.js";
 import { useLoader, usePolling } from "../../hooks.js";
 
 const HISTORY_MINUTES = 30;
+const HOST_KEY = "cloudpulse.host";
+
+function HostTabs({ summary, value, onChange }) {
+  return (
+    <div className="host-tabs" role="tablist" aria-label="Monitored server">
+      {summary.map((h) => (
+        <button key={h.host} type="button" role="tab" aria-selected={h.host === value}
+                className={`host-tab${h.host === value ? " active" : ""}`} onClick={() => onChange(h.host)}>
+          <span className={`dot dot-${h.overall}`} aria-hidden="true" />
+          {h.host}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function Overview() {
   const { user } = useAuth();
   const [selected, setSelected] = useState("cpu_percent");
-  const [status, loadStatus] = useLoader(() => api.status(), []);
-  const [history, loadHistory] = useLoader(() => api.history(selected, HISTORY_MINUTES), [selected]);
-  const [alerts, loadAlerts] = useLoader(() => api.alerts("active", 5), []);
+  const [host, setHostState] = useState(() => localStorage.getItem(HOST_KEY) || null);
+  const setHost = (h) => {
+    if (h) localStorage.setItem(HOST_KEY, h); else localStorage.removeItem(HOST_KEY);
+    setHostState(h);
+  };
+  const [status, loadStatus] = useLoader(async () => {
+    try {
+      return await api.status(host || undefined);
+    } catch (err) {
+      if (err.status === 404 && host) setHost(null); // the saved server was removed
+      throw err;
+    }
+  }, [host]);
+  const allHosts = status.data?.all_hosts || [];
+  // Until a server is chosen (or if it disappeared), show the first one.
+  const current = host && allHosts.includes(host) ? host : allHosts[0] || null;
+  useEffect(() => {
+    if (current && current !== host) setHost(current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
+  const [history, loadHistory] = useLoader(() => api.history(selected, HISTORY_MINUTES, current || undefined),
+    [selected, current]);
+  const [alerts, loadAlerts] = useLoader(() => api.alerts("active", 5, current || undefined), [current]);
   const [thresholds, loadThresholds] = useLoader(() => api.thresholds(), []);
   usePolling([loadStatus, loadHistory, loadAlerts], 5000);
   usePolling([loadThresholds], 30000);
 
-  const metrics = [...(status.data?.metrics || [])].sort(
+  const metrics = [...(status.data?.metrics || [])].filter((m) => !current || m.host === current).sort(
     (a, b) => METRIC_ORDER.indexOf(a.metric) - METRIC_ORDER.indexOf(b.metric)
   );
   const anySimulated = metrics.some((m) => m.source === "simulated");
@@ -33,15 +68,19 @@ export default function Overview() {
         <div>
           <h2>Hello{firstName ? `, ${firstName}` : ""} 👋</h2>
           <p className="muted small">
-            {status.data?.hosts?.length ? `Monitoring ${status.data.hosts.join(", ")}` : "Waiting for first metrics"}
+            {current ? `Monitoring ${current}` : "Waiting for first metrics"}
+            {allHosts.length > 1 ? ` · ${allHosts.length} servers` : ""}
             {status.data?.generated_at ? ` · updated ${formatTime(status.data.generated_at)}` : ""}
             {" · refreshes every 5 s"}
           </p>
         </div>
         <div className="overall-status">
-          <span className="muted small">Overall health</span>
+          <span className="muted small">Health of {current || "server"}</span>
           <StatusBadge level={status.data?.overall || "unknown"} large />
         </div>
+        {allHosts.length > 1 && (
+          <HostTabs summary={status.data.host_summary || []} value={current} onChange={setHost} />
+        )}
       </section>
 
       {user && !user.email_alerts && (
@@ -63,6 +102,13 @@ export default function Overview() {
         <p className="card muted">
           {status.data?.message || "No metrics yet."} The collector publishes every ~10 seconds; the first values
           usually appear within a minute of starting the stack.
+        </p>
+      )}
+
+      {current && metrics.length > 0 && metrics.every((m) => m.value === null) && (
+        <p className="alert alert-warning">
+          No data from <strong>{current}</strong> yet. A newly added server needs about 20 seconds. If it stays
+          empty, check that its Node Exporter is reachable{user?.role === "admin" ? <> (see <Link to="/admin/hosts">Admin → Hosts</Link>)</> : ""}.
         </p>
       )}
 

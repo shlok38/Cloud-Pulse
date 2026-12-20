@@ -16,11 +16,12 @@ from typing import Literal
 
 import jwt
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from psycopg_pool import PoolTimeout
 
 from . import google_oauth
+from . import hosts as hosts_mod
 from .alerting import classify, overall_health
 from .auth import (
     COOKIE_NAME,
@@ -35,6 +36,7 @@ from .config import load_settings
 from .db import Database
 from .models import (
     METRIC_UNITS,
+    HostCreate,
     LoginRequest,
     MetricName,
     SettingsUpdate,
@@ -79,6 +81,10 @@ async def lifespan(app: FastAPI):
             seed_admin(db)
         except Exception as exc:  # noqa: BLE001
             log.error("Could not seed admin account: %s", exc)
+        try:
+            sync_targets(db)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not write Prometheus targets file: %s", exc)
     app.state.db = db
     app.state.consumer = None
     if settings.start_consumer:
@@ -362,17 +368,31 @@ def send_test_email(db: Database = Depends(get_db), user: dict = Depends(get_cur
     return {"queued": True, "to": user["email"]}
 
 
+def visible_hosts(registered: list[str], latest: list[dict], now: datetime) -> list[str]:
+    """Registered servers, plus any other host that is still sending data (e.g. simulated mode).
+
+    A removed server disappears once its data is older than STALE_AFTER_SECONDS.
+    """
+    fresh = {row["host"] for row in latest
+             if (now - row["collected_at"]).total_seconds() <= settings.stale_after_seconds}
+    return list(registered) + sorted(fresh - set(registered))
+
+
 @app.get("/api/status")
-def status(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+def status(host: str | None = Query(None, max_length=64, description="Only this host"),
+           db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
     """Health of the MONITORED infrastructure: latest value + level for each metric."""
     now = datetime.now(timezone.utc)
     latest = db.latest_metrics()
     thresholds = {t["metric"]: t for t in db.get_thresholds()}
-    hosts = sorted({row["host"] for row in latest})
+    all_hosts = visible_hosts([h["name"] for h in db.list_hosts()], latest, now)
+    if host is not None and host not in all_hosts:
+        raise HTTPException(status_code=404, detail=f"Unknown host '{host}'.")
+    hosts = [host] if host else all_hosts
     by_key = {(row["host"], row["metric"]): row for row in latest}
 
     metrics = []
-    for host in hosts:
+    for host in all_hosts:
         for metric, unit in METRIC_UNITS.items():
             row = by_key.get((host, metric))
             th = thresholds.get(metric)
@@ -391,12 +411,18 @@ def status(db: Database = Depends(get_db), _user: dict = Depends(get_current_use
                             "warning": th["warning"] if th else None,
                             "critical": th["critical"] if th else None})
 
+    summary = [{"host": h, "overall": overall_health([m["level"] for m in metrics if m["host"] == h])}
+               for h in all_hosts]
+    metrics = [m for m in metrics if m["host"] in hosts]
     return {
         "overall": overall_health([m["level"] for m in metrics]),
         "hosts": hosts,
+        "all_hosts": all_hosts,
+        "host_summary": summary,
         "metrics": metrics,
         "stale_after_seconds": settings.stale_after_seconds,
-        "message": None if metrics else "No metrics received yet. Is the collector running?",
+        "message": None if any(m["value"] is not None for m in metrics)
+        else "No metrics received yet. Is the collector running?",
         "generated_at": now.isoformat(),
     }
 
@@ -411,11 +437,12 @@ def metrics_history(
     metric: MetricName,
     minutes: int = Query(30, ge=1, le=1440, description="Look-back window in minutes"),
     limit: int = Query(500, ge=1, le=5000),
+    host: str | None = Query(None, max_length=64, description="Only this host"),
     db: Database = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
-    points = db.history(metric, minutes, limit)
-    return {"metric": metric, "unit": METRIC_UNITS[metric], "minutes": minutes,
+    points = db.history(metric, minutes, limit, host)
+    return {"metric": metric, "unit": METRIC_UNITS[metric], "minutes": minutes, "host": host,
             "count": len(points), "points": points}
 
 
@@ -428,11 +455,63 @@ def metrics_count(db: Database = Depends(get_db), _user: dict = Depends(get_curr
 def alerts(
     status: Literal["active", "resolved", "all"] = "all",
     limit: int = Query(50, ge=1, le=500),
+    host: str | None = Query(None, max_length=64, description="Only this host"),
     db: Database = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
-    rows = db.list_alerts(status, limit)
+    rows = db.list_alerts(status, limit, host)
     return {"status": status, "count": len(rows), "alerts": rows}
+
+
+# ---------- monitored hosts ----------
+
+def sync_targets(db: Database) -> bool:
+    """Rewrite the Prometheus targets file from the hosts table."""
+    return hosts_mod.write_targets_file(settings.targets_file, db.list_hosts())
+
+
+@app.get("/api/hosts")
+def list_hosts(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+    """Registered servers with their Prometheus scrape health and the time of their last metric."""
+    health = hosts_mod.fetch_scrape_health(settings.prometheus_url)
+    now = datetime.now(timezone.utc)
+    rows = []
+    for h in db.list_hosts():
+        last = h["last_metric_at"]
+        rows.append({**h, "scrape": health.get(h["name"], {"health": "unknown", "last_error": None,
+                                                           "last_scrape": None}),
+                     "receiving": bool(last) and (now - last).total_seconds() <= settings.stale_after_seconds})
+    return {"hosts": rows, "prometheus_reachable": bool(health), "targets_file_enabled": bool(settings.targets_file)}
+
+
+@app.post("/api/admin/hosts", status_code=201)
+def add_host(body: HostCreate, db: Database = Depends(get_db), admin: dict = Depends(require_admin)):
+    if not settings.targets_file:
+        raise HTTPException(status_code=503, detail="Adding servers is not available: PROMETHEUS_TARGETS_FILE "
+                                                    "is not set for the backend.")
+    host = db.add_host(body.name, body.address, admin["email"])
+    if host is None:
+        raise HTTPException(status_code=409, detail="A server with this name or address already exists.")
+    if not sync_targets(db):
+        db.delete_host(body.name)
+        raise HTTPException(status_code=500, detail="Could not update the Prometheus targets file.")
+    db.add_audit(admin["email"], "host_added", f"{body.name} ({body.address})")
+    return host
+
+
+@app.delete("/api/admin/hosts/{name}")
+def remove_host(name: str = Path(..., max_length=64), db: Database = Depends(get_db),
+                admin: dict = Depends(require_admin)):
+    host = db.get_host(name)
+    if host is None:
+        raise HTTPException(status_code=404, detail="Server not found.")
+    if host["builtin"]:
+        raise HTTPException(status_code=400, detail="The built-in host is defined in prometheus.yml and "
+                                                    "cannot be removed here.")
+    db.delete_host(name)
+    sync_targets(db)
+    db.add_audit(admin["email"], "host_removed", f"{name} ({host['address']})")
+    return {"deleted": name}
 
 
 @app.get("/api/thresholds")

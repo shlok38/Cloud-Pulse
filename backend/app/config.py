@@ -15,6 +15,8 @@ class Settings:
     kafka_alerts_topic: str
     notifier_consumer_group: str
     alert_confirm_count: int
+    prometheus_url: str
+    targets_file: str
     stale_after_seconds: int
     start_consumer: bool
     jwt_secret: str
@@ -71,6 +73,9 @@ def load_settings() -> Settings:
         notifier_consumer_group=os.getenv("NOTIFIER_CONSUMER_GROUP", "cloudpulse-notifier"),
         # How many readings in a row must agree before an alert opens, escalates or closes.
         alert_confirm_count=max(1, int(os.getenv("ALERT_CONFIRM_COUNT", "3"))),
+        prometheus_url=os.getenv("PROMETHEUS_URL", "http://prometheus:9090").strip(),
+        # JSON file shared with Prometheus (file_sd_configs). Empty = don't write one.
+        targets_file=os.getenv("PROMETHEUS_TARGETS_FILE", "").strip(),
         stale_after_seconds=int(os.getenv("STALE_AFTER_SECONDS", "60")),
         start_consumer=_bool("START_CONSUMER", "true"),
         jwt_secret=jwt_secret,

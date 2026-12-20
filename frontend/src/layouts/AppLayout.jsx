@@ -11,6 +11,7 @@ const TITLES = {
   "/app/alerts": "Alerts",
   "/app/settings": "Settings",
   "/admin/users": "Users",
+  "/admin/hosts": "Servers",
   "/admin/thresholds": "Alert thresholds",
   "/admin/audit": "Audit log",
   "/admin/system": "System status",
@@ -62,6 +63,7 @@ export default function AppLayout() {
             <>
               <div className="side-section">Administration</div>
               <NavLink to="/admin/users"><span aria-hidden="true">◉</span> Users</NavLink>
+              <NavLink to="/admin/hosts"><span aria-hidden="true">▤</span> Servers</NavLink>
               <NavLink to="/admin/thresholds"><span aria-hidden="true">◫</span> Thresholds</NavLink>
               <NavLink to="/admin/audit"><span aria-hidden="true">≣</span> Audit log</NavLink>
               <NavLink to="/admin/system"><span aria-hidden="true">⚙</span> System</NavLink>

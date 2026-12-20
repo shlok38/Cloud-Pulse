@@ -22,18 +22,19 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | Persist history + alerts | Backend consumes the topic and writes to PostgreSQL tables `metrics`, `alerts` |
 | REST API | FastAPI: health, status, history, alerts, thresholds (GET/PUT) |
 | Website | React + React Router: landing page, sign-in, sign-up, app shell with sidebar, light/dark theme, mobile layout |
-| Dashboard | Overall health, 4 current-value cards, 30-min history chart, active alerts, full alert history page |
+| Dashboard | Overall health, 4 current-value cards, 30-min history chart, active alerts, full alert history page; tabs to switch between servers |
+| Several servers | Admins add servers (name + Node Exporter address) in **Admin → Servers**; Prometheus picks them up from a targets file without a restart, and the collector reads every server |
 | Threshold alerts | Thresholds stored in PostgreSQL, editable by admins; state-based alerts without duplicates |
 | Accounts | Sign-up/sign-in with email + password **or Google** (OAuth 2.0 / OpenID Connect), bcrypt password hashes, JWT session in an HttpOnly cookie, roles `user` and `admin` |
 | Alert events | New alerts go to a second Kafka topic (`cloudpulse.alerts`) through a transactional outbox; a separate **notifier** service consumes them with its own consumer group and sends the emails |
 | Flapping protection | An alert opens, escalates or closes only after 3 readings in a row agree (`ALERT_CONFIRM_COUNT`) |
 | Email alerts | Opt-in per user: alert emails over SMTP (real Gmail via App Password, or the bundled Mailpit test inbox), outbox table with retries, 15-min cooldown, test-email button |
 | Admin panel | Manage users (role, enable/disable, delete), edit thresholds, audit log, system status |
-| Tests + CI | 107 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
+| Tests + CI | 132 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
 | Optional demos | Grafana + cAdvisor (Compose profile `extras`), Kubernetes manifests, AWS outline |
 
 **Intentionally out of scope:** password reset by email, email verification for password
-sign-ups, two-factor login, Slack/SMS notifications, multiple Kafka brokers, monitoring many hosts,
+sign-ups, two-factor login, Slack/SMS notifications, multiple Kafka brokers, automatic server discovery,
 data retention jobs, Terraform, autoscaling, TLS.
 
 **Real vs. simulated:**
@@ -65,9 +66,9 @@ flowchart LR
 
 | Component | Role |
 |---|---|
-| **Node Exporter** | Exposes host CPU, memory, filesystem and network counters. |
-| **Prometheus** | Scrapes Node Exporter every 5 s and answers PromQL queries. |
-| **Collector** (`collector/collector.py`) | Every 10 s runs 4 PromQL queries, converts results to normalized events, and publishes them to Kafka (key = host). It creates the topic at startup if it is missing. |
+| **Node Exporter** | Exposes host CPU, memory, filesystem and network counters. One runs in Compose (`docker-host`); more servers can be added. |
+| **Prometheus** | Scrapes every Node Exporter every 5 s and answers PromQL queries. Each target carries a `host` label. |
+| **Collector** (`collector/collector.py`) | Every 10 s runs 4 PromQL queries grouped `by (host)`, so one query returns a value for every server. Converts results to normalized events and publishes them to Kafka (key = host). It creates the topic at startup if it is missing. |
 | **Kafka** | Durable event log that decouples producers from consumers. |
 | **Backend** (`backend/app`) | A background thread consumes events. It validates them, inserts each into `metrics`, and updates `alerts` in the same transaction, then commits the Kafka offset. It also serves the REST API. |
 | **Alert publisher** (`backend/app/alert_publisher.py`) | Thread in the backend. Sends alerts that are not yet published to the Kafka topic `cloudpulse.alerts`, waits for Kafka to confirm, then marks them published (transactional outbox, see below). |
@@ -180,6 +181,7 @@ project-final/
 │   │   ├── notifier.py          # separate notifier service (cloudpulse.alerts -> emails)
 │   │   ├── notifications.py     # email building and SMTP sending
 │   │   ├── google_oauth.py      # Sign in with Google (OAuth 2.0 / OpenID Connect)
+│   │   ├── hosts.py             # monitored servers: Prometheus targets file + scrape health
 │   │   └── schema.sql           # tables (metrics, alerts, thresholds, users, audit_log)
 │   ├── Dockerfile
 │   ├── .dockerignore
@@ -189,6 +191,7 @@ project-final/
 │   └── tests/
 │       ├── test_alerting.py     # alert rules incl. flapping protection
 │       ├── test_alert_events.py # outbox publisher + notifier consumer
+│       ├── test_hosts.py        # add/remove servers, targets file, per-host status
 │       ├── test_notifications.py
 │       ├── test_google.py
 │       ├── test_models.py
@@ -372,6 +375,33 @@ to read them. Nothing leaves your laptop.
 
 Gmail limits personal accounts to roughly 500 emails per day, which is plenty for a demo.
 
+### Monitoring more servers (Admin → Servers)
+
+An admin can add any machine that runs **Node Exporter** and is reachable from your laptop:
+
+1. On the other machine (Linux with Docker: a second laptop, VM, Raspberry Pi or cloud VM):
+   ```bash
+   docker run -d --name node-exporter --restart unless-stopped --net=host --pid=host \
+     -v /:/host:ro,rslave prom/node-exporter:v1.8.2 --path.rootfs=/host
+   ```
+   Check from your laptop that `http://<its-ip>:9100/metrics` opens (port 9100 open in its firewall).
+2. In CloudPulse: **Admin → Servers → Add a server**, name `web-1`, address `192.168.1.20:9100`.
+3. Within ~10 s Prometheus starts scraping it (scrape status **Up** on the Servers page), ~10 s
+   later the first metrics arrive, and a `web-1` tab appears on the dashboard.
+
+How it works: the backend stores the server in the `hosts` table and rewrites
+`hosts.json` on a Docker volume shared with Prometheus (`file_sd_configs` in
+`prometheus/prometheus.yml`). Prometheus re-reads that file every 10 s and labels the target
+`host=web-1`; the collector's queries group by that label, so new servers need no code or
+restart. Removing a server stops scraping it, resolves its active alerts and keeps its history.
+Thresholds are shared by all servers.
+
+**Demo on one laptop:** `docker compose --profile demo-host up -d` starts a second Node
+Exporter; add it as `demo-server` / `node-exporter-2:9100`. It runs in the same Docker VM, so its
+CPU and memory match `docker-host`. It proves the add-a-server flow, not a second machine.
+Windows machines need `windows_exporter`, whose metric names differ; CloudPulse reads Node
+Exporter (Linux/macOS) metrics only.
+
 ### Optional extras (Grafana + cAdvisor)
 
 ```bash
@@ -421,11 +451,14 @@ test user it created at the end.
 | `GET /api/me/notifications` | signed in | Your recent emails and their delivery status |
 | `POST /api/me/notifications/test` | signed in | Queue a test email to yourself (max one per minute) |
 | `GET /api/auth/me` | signed in | The current user |
-| `GET /api/status` | signed in | Monitored host: overall health (`healthy`/`warning`/`critical`/`unknown`) and latest value, level and staleness per metric |
+| `GET /api/status?host=web-1` | signed in | Overall health (`healthy`/`warning`/`critical`/`unknown`) and latest value, level and staleness per metric. `host` is optional; `host_summary` gives the health of every server |
+| `GET /api/hosts` | signed in | Registered servers with Prometheus scrape health and whether data is arriving |
+| `POST /api/admin/hosts` | admin | Body `{"name":"web-1","address":"192.168.1.20:9100"}` → 201; 409 if name/address used, 422 if invalid |
+| `DELETE /api/admin/hosts/{name}` | admin | Stop monitoring a server (the built-in `docker-host` can't be removed) |
 | `GET /api/metrics/latest` | signed in | Latest stored value per host + metric |
-| `GET /api/metrics/history?metric=cpu_percent&minutes=30&limit=500` | signed in | Stored points, oldest first (`minutes` 1–1440, `limit` 1–5000) |
+| `GET /api/metrics/history?metric=cpu_percent&minutes=30&limit=500&host=web-1` | signed in | Stored points, oldest first (`minutes` 1–1440, `limit` 1–5000, `host` optional) |
 | `GET /api/metrics/count` | signed in | Total stored metric rows |
-| `GET /api/alerts?status=active\|resolved\|all&limit=50` | signed in | Alert history, newest first |
+| `GET /api/alerts?status=active\|resolved\|all&limit=50&host=web-1` | signed in | Alert history, newest first (`host` optional) |
 | `GET /api/thresholds` | signed in | Current thresholds |
 | `PUT /api/thresholds/{metric}` | admin | Body `{"warning": 70, "critical": 90}` |
 | `GET /api/admin/users` | admin | All users |
@@ -503,8 +536,8 @@ can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /d
 
 ### Unit tests and lint (no Docker needed)
 ```bash
-cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 101 tests
-cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 6 tests
+cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 123 tests
+cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 9 tests
 cd frontend  && npm ci && npm run build
 ```
 
@@ -517,6 +550,7 @@ cd frontend  && npm ci && npm run build
 6. Sign out, sign in as the admin, lower the CPU threshold in Admin → Thresholds, and show the alert appear. Then restore it and show it resolve. Open Admin → Audit log to show the change was recorded, and Admin → Users to promote or disable the account from step 4.
 7. `docker compose stop postgres`: the dashboard shows an error, but the collector keeps publishing to Kafka. Run `docker compose start postgres` and the backend catches up from Kafka with no data lost. This shows why the event log matters.
 8. **Notifier catch-up (Kafka fan-out):** turn on email alerts in Settings, run `docker compose stop notifier`, then trigger an alert. The alert appears on the dashboard but no email arrives, and `kafka-consumer-groups.sh --describe --group cloudpulse-notifier` shows lag 1. Run `docker compose start notifier`: within ~10 s the email arrives (Mailpit at http://localhost:8025, or Gmail) and the lag drops to 0.
+9. **Add a server:** `docker compose --profile demo-host up -d`, then Admin → Servers → add `demo-server` / `node-exporter-2:9100`. Show the scrape status turn **Up**, the new tab on the dashboard, and the collector log (`docker compose logs -f collector`) publishing events for both hosts.
 
 ## 6. CI (GitHub Actions)
 
@@ -528,7 +562,7 @@ cd frontend  && npm ci && npm run build
 
 ## 7. Limitations (state these honestly)
 
-- One monitored host; on Docker Desktop that host is Docker's Linux VM.
+- The built-in host is Docker's Linux VM on Docker Desktop. Extra servers need Node Exporter (no Windows support) and must be reachable from the laptop; thresholds are global, not per server.
 - The network metric covers only the Node Exporter container's network namespace in the Compose demo.
 - Single Kafka broker and single PostgreSQL instance, so there is no high availability.
 - Accounts are basic: no password reset, email verification or two-factor login. The demo
@@ -544,7 +578,7 @@ cd frontend  && npm ci && npm run build
 1. Slack or webhook notifications as a third consumer group on `cloudpulse.alerts`.
 2. Publish `alert.resolved` events too, and email when an alert clears.
 3. A retention job (e.g. delete metrics older than 7 days) or TimescaleDB.
-4. Monitoring several hosts (several Node Exporters, host selector in the UI).
+4. Per-server thresholds, and server groups/tags.
 5. Server-Sent Events for live dashboard updates instead of polling.
 6. Container metrics from cAdvisor as additional event types.
 7. Deploy to AWS following `docs/aws-deployment.md`, or to minikube with `k8s/`.

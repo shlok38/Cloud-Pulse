@@ -3,10 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi.testclient import TestClient
 from psycopg_pool import PoolTimeout
-
-from app.main import app, get_current_user, get_db
 
 NOW = datetime.now(timezone.utc)
 THRESHOLDS = [
@@ -19,10 +16,34 @@ THRESHOLDS = [
 
 
 class FakeDB:
-    def __init__(self, latest=None, fail=False):
+    def __init__(self, latest=None, fail=False, hosts=None):
         self.latest = latest or []
         self.fail = fail
         self.updated = None
+        self.hosts = hosts if hosts is not None else [
+            {"id": 1, "name": "docker-host", "address": "node-exporter:9100", "builtin": True,
+             "created_by": None, "created_at": NOW, "last_metric_at": None}]
+        self.history_args = None
+
+    def list_hosts(self):
+        self._check()
+        return self.hosts
+
+    def get_host(self, name):
+        return next((h for h in self.hosts if h["name"] == name), None)
+
+    def add_host(self, name, address, created_by):
+        if any(h["name"] == name or h["address"] == address for h in self.hosts):
+            return None
+        host = {"id": len(self.hosts) + 1, "name": name, "address": address, "builtin": False,
+                "created_by": created_by, "created_at": NOW, "last_metric_at": None}
+        self.hosts.append(host)
+        return host
+
+    def delete_host(self, name):
+        before = len(self.hosts)
+        self.hosts = [h for h in self.hosts if h["name"] != name or h["builtin"]]
+        return len(self.hosts) < before
 
     def _check(self):
         if self.fail:
@@ -39,11 +60,12 @@ class FakeDB:
         self._check()
         return THRESHOLDS
 
-    def history(self, metric, minutes, limit):
+    def history(self, metric, minutes, limit, host=None):
         self._check()
+        self.history_args = (metric, minutes, limit, host)
         return []
 
-    def list_alerts(self, status, limit):
+    def list_alerts(self, status, limit, host=None):
         self._check()
         return []
 
@@ -62,26 +84,23 @@ ADMIN = {"id": 1, "email": "admin@example.com", "full_name": "Admin", "role": "a
 VIEWER = {**ADMIN, "id": 2, "email": "viewer@example.com", "role": "user"}
 
 
-@pytest.fixture
-def client_with():
-    def make(db, user=ADMIN):
-        app.dependency_overrides[get_db] = lambda: db
-        if user is not None:
-            app.dependency_overrides[get_current_user] = lambda: user
-        return TestClient(app)  # no "with": lifespan (real DB/Kafka) is not started
-    yield make
-    app.dependency_overrides.clear()
-
-
 def row(metric, value, unit="percent", age=5):
     return {"host": "docker-host", "metric": metric, "value": value, "unit": unit,
             "source": "prometheus", "collected_at": NOW - timedelta(seconds=age)}
 
 
 def test_status_empty_is_unknown(client_with):
-    body = client_with(FakeDB()).get("/api/status").json()
+    body = client_with(FakeDB(hosts=[])).get("/api/status").json()
     assert body["overall"] == "unknown"
     assert body["metrics"] == []
+    assert "No metrics" in body["message"]
+
+
+def test_status_registered_host_without_data(client_with):
+    body = client_with(FakeDB()).get("/api/status").json()
+    assert body["all_hosts"] == ["docker-host"]
+    assert body["overall"] == "unknown"
+    assert all(m["value"] is None for m in body["metrics"])
     assert "No metrics" in body["message"]
 
 

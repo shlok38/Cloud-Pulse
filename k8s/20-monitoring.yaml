@@ -45,7 +45,10 @@ data:
     scrape_configs:
       - job_name: node
         static_configs:
+          # The collector groups by the `host` label. Servers added in the website are not
+          # picked up in this k8s demo (no shared targets file); add them here instead.
           - targets: ["node-exporter:9100"]
+            labels: { host: k8s-node }
 ---
 apiVersion: apps/v1
 kind: Deployment
