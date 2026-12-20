@@ -33,6 +33,19 @@ Thresholds (warning/critical) are stored in PostgreSQL and editable from the das
 Alerts are **state-based**: one active alert per metric, updated rather than duplicated,
 resolved when the value recovers, and replaced when severity changes.
 
+**Flapping protection:** an alert changes state only when the last 3 readings agree. One
+spike doesn't open an alert, and one dip doesn't close it. A value hovering around the
+threshold therefore produces one alert instead of a stream of open/close pairs. The cost is
+a delay of about 20–30 s, which is the usual trade-off in monitoring tools.
+
+**Alert events through Kafka:** a new alert is published to a second topic,
+`cloudpulse.alerts`, and a separate **notifier** service consumes it and sends the emails.
+The backend writes the alert to PostgreSQL first, and a relay thread publishes it to Kafka
+afterwards (the "transactional outbox" pattern), so an alert is never lost between the
+database and Kafka. Demo: stop the notifier, trigger an alert, start the notifier, and the
+email still arrives, because Kafka kept the event and the notifier's consumer group
+remembers where it stopped.
+
 ## 6. Accounts and roles
 Visitors see a public landing page and can sign up. Signed-in users view the dashboard; admins
 also manage users, change thresholds, and read an audit log. Passwords are bcrypt-hashed,
@@ -45,9 +58,8 @@ for an ID token and verifies the token's signature and audience with Google's pu
 A random `state` value stops forged callbacks. Google is optional: without a client ID the
 button is hidden and email + password still works.
 
-**Email alerts:** users opt in from Settings. When an alert opens, the backend writes one row
-per subscriber into a `notifications` table in the same transaction as the alert (an
-"outbox"), and a background worker sends the emails over SMTP: real Gmail with an App
+**Email alerts:** users opt in from Settings. The notifier service writes one row per
+subscriber into a `notifications` table and sends the emails over SMTP: real Gmail with an App
 Password, or the local Mailpit inbox in the demo. Failed sends retry with back-off, and a
 15-minute cooldown per metric stops a flapping value from flooding inboxes.
 
@@ -62,7 +74,7 @@ the only notification channel, no data retention, a narrow network metric in the
 alert flapping. It is a demonstration, not production monitoring.
 
 ## 9. What I would do next
-Alert hysteresis, moving email sending into its own Kafka consumer (shows fan-out), multi-host support,
+Slack/webhook notifications as another consumer group, multi-host support,
 data retention, and live updates via Server-Sent Events.
 
 ## Likely questions
@@ -73,3 +85,13 @@ data retention, and live updates via Server-Sent Events.
   production you would split it so the API and consumer scale independently.
 - *What happens if Kafka goes down?* The collector logs delivery failures and keeps trying,
   and the API still serves stored data. Status becomes `unknown` once data is older than 60 s.
+- *Why not send the email straight from the backend?* Then the backend must know about every
+  way of notifying people, and a slow or broken mail server slows down metric processing. With
+  an event, the backend just says "an alert opened"; any number of services (email today,
+  Slack tomorrow) can react, each at its own pace.
+- *Why the outbox instead of publishing to Kafka right after saving the alert?* If the backend
+  crashed between the database commit and the Kafka publish, the alert would never be
+  announced. With the outbox, the "not yet published" flag is saved in the same transaction as
+  the alert, so the relay always finds it later.
+- *Can an email be sent twice?* Kafka delivers at least once, so the notifier may see the same
+  event again after a crash. A unique index on (user, alert) turns the repeat into a no-op.

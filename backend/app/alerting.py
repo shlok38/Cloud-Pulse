@@ -8,6 +8,16 @@ Alert behaviour (state-based, no duplicates):
   * Level changes                   -> resolve the active alert, and open a new
                                        one if the new level is warning/critical.
   * Back to ok                      -> resolve the active alert.
+
+Flapping protection ("confirm count", ALERT_CONFIRM_COUNT, default 3):
+  The level used above is not the latest reading on its own. It is the level the
+  last N readings agree on:
+  * raise (ok -> warning, warning -> critical) only when ALL of the last N readings
+    are at least that high;
+  * lower (critical -> warning, warning -> ok) only when ALL of the last N readings
+    are below the current level.
+  Anything in between keeps the current state. With N = 1 every reading counts on
+  its own (the behaviour before this rule existed).
 """
 
 from dataclasses import dataclass
@@ -28,6 +38,25 @@ class AlertAction:
     resolve_existing: bool = False
     update_existing: bool = False
     open_new: str | None = None  # severity of the alert to open, if any
+
+
+def confirmed_level(active_severity: str | None, recent_levels: list[str], confirm: int) -> str:
+    """Return the level the alert should be at, given the most recent readings (newest first).
+
+    `active_severity` is the severity of the current active alert (None means "ok").
+    """
+    current = active_severity or "ok"
+    window = recent_levels[:max(confirm, 1)]
+    if len(window) < max(confirm, 1):
+        return current  # not enough readings yet to change anything
+    rank = LEVEL_ORDER.__getitem__
+    lowest = min(window, key=rank)
+    highest = max(window, key=rank)
+    if rank(lowest) > rank(current):
+        return lowest  # every recent reading is above the current level -> raise
+    if rank(highest) < rank(current):
+        return highest  # every recent reading is below the current level -> lower
+    return current
 
 
 def plan_alert_action(active_severity: str | None, level: str) -> AlertAction:

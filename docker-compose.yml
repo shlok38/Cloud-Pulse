@@ -97,6 +97,9 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
       KAFKA_TOPIC: ${KAFKA_TOPIC:-cloudpulse.metrics}
       KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-cloudpulse-backend}
+      KAFKA_ALERTS_TOPIC: ${KAFKA_ALERTS_TOPIC:-cloudpulse.alerts}
+      NOTIFIER_CONSUMER_GROUP: ${NOTIFIER_CONSUMER_GROUP:-cloudpulse-notifier}
+      ALERT_CONFIRM_COUNT: ${ALERT_CONFIRM_COUNT:-3}
       STALE_AFTER_SECONDS: ${STALE_AFTER_SECONDS:-60}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
@@ -109,12 +112,11 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      # The backend only needs to know whether email is configured (for the UI and test
+      # emails). The SMTP login is given to the notifier service only.
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
-      SMTP_USERNAME: ${SMTP_USERNAME:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-CloudPulse Alerts <alerts@cloudpulse.local>}
-      SMTP_SECURITY: ${SMTP_SECURITY:-none}
       NOTIFY_COOLDOWN_MINUTES: ${NOTIFY_COOLDOWN_MINUTES:-15}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
@@ -129,6 +131,37 @@ services:
       timeout: 5s
       retries: 10
       start_period: 15s
+    restart: unless-stopped
+
+  notifier:
+    # Separate service: reads alert events from Kafka topic cloudpulse.alerts (own consumer
+    # group) and sends the emails. Same image as the backend, different command.
+    build: ./backend
+    command: ["python", "-m", "app.notifier"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cloudpulse}:${POSTGRES_PASSWORD:-cloudpulse_demo_password}@postgres:5432/${POSTGRES_DB:-cloudpulse}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_ALERTS_TOPIC: ${KAFKA_ALERTS_TOPIC:-cloudpulse.alerts}
+      NOTIFIER_CONSUMER_GROUP: ${NOTIFIER_CONSUMER_GROUP:-cloudpulse-notifier}
+      JWT_SECRET: ${JWT_SECRET:-}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-CloudPulse Alerts <alerts@cloudpulse.local>}
+      SMTP_SECURITY: ${SMTP_SECURITY:-none}
+      NOTIFY_COOLDOWN_MINUTES: ${NOTIFY_COOLDOWN_MINUTES:-15}
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      # Healthy while the heartbeat file was touched in the last 30 seconds.
+      test: ["CMD", "python", "-c", "import os, time, sys; sys.exit(0 if time.time() - os.path.getmtime('/tmp/notifier-heartbeat') < 30 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   mailpit:

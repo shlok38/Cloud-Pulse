@@ -49,13 +49,44 @@ spec:
               valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: GOOGLE_CLIENT_ID } }
             - name: GOOGLE_CLIENT_SECRET
               valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: GOOGLE_CLIENT_SECRET } }
+          readinessProbe:
+            httpGet: { path: /api/health, port: 8000 }
+            periodSeconds: 10
+---
+# Notifier: reads alert events from Kafka topic cloudpulse.alerts and sends emails.
+# Same image as the backend, different command. Only this pod gets the SMTP login.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notifier
+  namespace: cloudpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: notifier }
+  template:
+    metadata:
+      labels: { app: notifier }
+    spec:
+      containers:
+        - name: notifier
+          image: cloudpulse-mvp-backend:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.notifier"]
+          envFrom:
+            - configMapRef: { name: cloudpulse-config }
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: DATABASE_URL } }
             - name: SMTP_USERNAME
               valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: SMTP_USERNAME } }
             - name: SMTP_PASSWORD
               valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: SMTP_PASSWORD } }
-          readinessProbe:
-            httpGet: { path: /api/health, port: 8000 }
-            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import os, time, sys; sys.exit(0 if time.time() - os.path.getmtime('/tmp/notifier-heartbeat') < 30 else 1)"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
 ---
 apiVersion: v1
 kind: Service

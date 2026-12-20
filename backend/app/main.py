@@ -44,7 +44,7 @@ from .models import (
     check_password_strength,
     validate_threshold_for_metric,
 )
-from .notifications import EmailNotifier, build_test_email
+from .notifications import build_test_email
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("cloudpulse.api")
@@ -71,7 +71,7 @@ def seed_admin(db: Database) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db = Database(settings.database_url, email_enabled=settings.email_enabled,
+    db = Database(settings.database_url, alert_confirm_count=settings.alert_confirm_count,
                   notify_cooldown_minutes=settings.notify_cooldown_minutes, app_base_url=settings.app_base_url)
     db.open()
     if db.init_schema_with_retry(attempts=10, delay=2):
@@ -88,18 +88,21 @@ async def lifespan(app: FastAPI):
                                   settings.kafka_topic, settings.kafka_consumer_group)
         consumer.start()
         app.state.consumer = consumer
-    app.state.notifier = None
-    if settings.email_enabled and settings.start_notifier:
-        notifier = EmailNotifier(db, settings)
-        notifier.start()
-        app.state.notifier = notifier
-        log.info("Email alerts enabled via %s:%s", settings.smtp_host, settings.smtp_port)
-    else:
-        log.info("Email alerts disabled (set SMTP_HOST and SMTP_FROM to enable)")
+    app.state.publisher = None
+    if settings.start_consumer and settings.start_publisher:
+        from .alert_publisher import AlertPublisher  # imported here so tests need no Kafka
+
+        publisher = AlertPublisher(db, settings.kafka_bootstrap_servers, settings.kafka_alerts_topic)
+        publisher.start()
+        app.state.publisher = publisher
+    log.info("Alerts change state after %d matching readings in a row; alert events go to Kafka topic '%s'",
+             settings.alert_confirm_count, settings.kafka_alerts_topic)
+    log.info("Email alerts %s", f"configured ({settings.smtp_host}:{settings.smtp_port}); sent by the notifier service"
+             if settings.email_enabled else "disabled (set SMTP_HOST and SMTP_FROM to enable)")
     log.info("Sign in with Google %s", "enabled" if settings.google_enabled else
              "disabled (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable)")
     yield
-    for worker in (app.state.consumer, app.state.notifier):
+    for worker in (app.state.consumer, app.state.publisher):
         if worker:
             worker.stop()
             worker.join(timeout=5)
@@ -499,6 +502,27 @@ def admin_audit(limit: int = Query(100, ge=1, le=1000), db: Database = Depends(g
     return {"entries": db.list_audit(limit)}
 
 
+NOTIFIER_STALE_SECONDS = 30
+
+
+def notifier_status(db: Database) -> dict:
+    """Summary of the separate notifier service, from the heartbeat it writes every 5 s."""
+    row = db.get_service_status("notifier")
+    if row is None:
+        return {"running": False, "last_seen": None}
+    info = row["info"] or {}
+    sender = info.get("sender") or {}
+    consumer = info.get("consumer") or {}
+    return {
+        "running": row["age_seconds"] < NOTIFIER_STALE_SECONDS,
+        "last_seen": row["last_seen"],
+        "consumer_connected": bool(consumer.get("connected")),
+        "events_consumed": consumer.get("events_consumed", 0),
+        "sent": sender.get("sent", 0),
+        "last_error": sender.get("last_error") or consumer.get("last_error"),
+    }
+
+
 @app.get("/api/admin/system")
 def admin_system(request: Request, db: Database = Depends(get_db), _admin: dict = Depends(require_admin)):
     return {
@@ -506,6 +530,11 @@ def admin_system(request: Request, db: Database = Depends(get_db), _admin: dict 
         "kafka_consumer": consumer_stats(request),
         "kafka_topic": settings.kafka_topic,
         "kafka_consumer_group": settings.kafka_consumer_group,
+        "alert_publisher": dict(request.app.state.publisher.stats)
+        if getattr(request.app.state, "publisher", None) else {"running": False},
+        "alerts_topic": settings.kafka_alerts_topic,
+        "notifier_consumer_group": settings.notifier_consumer_group,
+        "alert_confirm_count": settings.alert_confirm_count,
         "stats": db.system_stats(),
         "signup_enabled": settings.allow_signup,
         "google_enabled": settings.google_enabled,
@@ -514,8 +543,7 @@ def admin_system(request: Request, db: Database = Depends(get_db), _admin: dict 
             "smtp_host": settings.smtp_host or None,
             "smtp_port": settings.smtp_port,
             "from": settings.smtp_from or None,
-            "worker": dict(request.app.state.notifier.stats) if getattr(request.app.state, "notifier", None)
-            else {"running": False},
+            "worker": notifier_status(db),
             "queue": db.notification_stats(),
             "cooldown_minutes": settings.notify_cooldown_minutes,
         },

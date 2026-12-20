@@ -10,7 +10,7 @@ demo secret in plain YAML, and no ingress or TLS.
 | `00-namespace-config.yaml` | Namespace, ConfigMap (same variables as `.env.example`), demo Secret |
 | `10-postgres-kafka.yaml` | PostgreSQL and single-node KRaft Kafka (Deployments + Services) |
 | `20-monitoring.yaml` | Node Exporter DaemonSet, Prometheus Deployment and config |
-| `30-apps.yaml` | Collector, backend and frontend Deployments; frontend NodePort 30080 |
+| `30-apps.yaml` | Collector, backend, notifier (same image as backend) and frontend Deployments; frontend NodePort 30080 |
 
 ## Try it with minikube
 

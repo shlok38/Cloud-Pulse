@@ -67,6 +67,11 @@ MSG=$(MSYS_NO_PATHCONV=1 docker compose exec -T kafka /opt/kafka/bin/kafka-conso
   --bootstrap-server localhost:9092 --topic cloudpulse.metrics --from-beginning \
   --max-messages 1 --timeout-ms 20000 2>/dev/null || true)
 echo "$MSG" | grep -q '"metric"' && pass "read an event from topic cloudpulse.metrics" || fail "no event read from Kafka"
+has_alert_topic() { MSYS_NO_PATHCONV=1 docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --list 2>/dev/null | grep -qx 'cloudpulse.alerts'; }
+wait_for "alert topic cloudpulse.alerts exists (created by the backend's publisher)" has_alert_topic
+notifier_up() { curl -fsS "${AUTH[@]}" "$API/api/admin/system" | grep -q '"worker":{"running":true'; }
+wait_for "notifier service is running (heartbeat seen by the backend)" notifier_up
 
 echo "5) PostgreSQL has rows"
 ROWS=$(docker compose exec -T postgres psql -U "${POSTGRES_USER:-cloudpulse}" -d "${POSTGRES_DB:-cloudpulse}" \

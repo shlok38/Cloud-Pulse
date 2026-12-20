@@ -25,9 +25,11 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | Dashboard | Overall health, 4 current-value cards, 30-min history chart, active alerts, full alert history page |
 | Threshold alerts | Thresholds stored in PostgreSQL, editable by admins; state-based alerts without duplicates |
 | Accounts | Sign-up/sign-in with email + password **or Google** (OAuth 2.0 / OpenID Connect), bcrypt password hashes, JWT session in an HttpOnly cookie, roles `user` and `admin` |
+| Alert events | New alerts go to a second Kafka topic (`cloudpulse.alerts`) through a transactional outbox; a separate **notifier** service consumes them with its own consumer group and sends the emails |
+| Flapping protection | An alert opens, escalates or closes only after 3 readings in a row agree (`ALERT_CONFIRM_COUNT`) |
 | Email alerts | Opt-in per user: alert emails over SMTP (real Gmail via App Password, or the bundled Mailpit test inbox), outbox table with retries, 15-min cooldown, test-email button |
 | Admin panel | Manage users (role, enable/disable, delete), edit thresholds, audit log, system status |
-| Tests + CI | 85 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
+| Tests + CI | 107 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
 | Optional demos | Grafana + cAdvisor (Compose profile `extras`), Kubernetes manifests, AWS outline |
 
 **Intentionally out of scope:** password reset by email, email verification for password
@@ -55,6 +57,9 @@ flowchart LR
     DB -->|SELECT| B
     B -->|REST /api/*| N[nginx + React<br/>:3000]
     U((Browser)) --> N
+    B -->|new alerts, via outbox<br/>topic cloudpulse.alerts| K
+    K -->|consumer group<br/>cloudpulse-notifier| NT[Notifier<br/>Python]
+    NT -->|queue + send| M[SMTP: Mailpit :8025<br/>or Gmail]
     P -. optional .-> G[Grafana :3001]
 ```
 
@@ -65,13 +70,47 @@ flowchart LR
 | **Collector** (`collector/collector.py`) | Every 10 s runs 4 PromQL queries, converts results to normalized events, and publishes them to Kafka (key = host). It creates the topic at startup if it is missing. |
 | **Kafka** | Durable event log that decouples producers from consumers. |
 | **Backend** (`backend/app`) | A background thread consumes events. It validates them, inserts each into `metrics`, and updates `alerts` in the same transaction, then commits the Kafka offset. It also serves the REST API. |
-| **PostgreSQL** | Stores metric history, alerts and thresholds. |
+| **Alert publisher** (`backend/app/alert_publisher.py`) | Thread in the backend. Sends alerts that are not yet published to the Kafka topic `cloudpulse.alerts`, waits for Kafka to confirm, then marks them published (transactional outbox, see below). |
+| **Notifier** (`backend/app/notifier.py`) | Separate container (same image, command `python -m app.notifier`). Consumes `cloudpulse.alerts` as consumer group `cloudpulse-notifier`, queues one email per subscribed user, and sends them over SMTP. |
+| **PostgreSQL** | Stores metric history, alerts, thresholds, users, the email queue and the audit log. |
 | **Frontend** | React app built by Vite and served by nginx, which proxies `/api` to the backend, so no CORS setup is needed. |
 
-**Why one backend service instead of a separate consumer microservice?** The consumer runs
-as a thread inside the FastAPI process. That removes one container, one Dockerfile and a
-second database client while keeping the event-driven flow. The trade-off is that the API and
-consumer cannot scale separately; for this project that is acceptable.
+**Why is the metric consumer inside the backend, but the notifier separate?** The metric
+consumer runs as a thread inside the FastAPI process: it shares the database code with the API,
+and a separate container would add little. The notifier is separate on purpose: it shows the
+main benefit of Kafka. Two consumer groups (`cloudpulse-backend` on metrics,
+`cloudpulse-notifier` on alerts) each keep their own read position, so the notifier can be
+stopped, restarted or replaced without the backend noticing, and no alert is lost meanwhile.
+
+**Alert event flow (transactional outbox):**
+1. The metric consumer stores a reading and, if needed, opens an alert in **one** database
+   transaction. The new alert row has `published_at = NULL`.
+2. The alert publisher reads unpublished alerts every 2 s, publishes them to
+   `cloudpulse.alerts` (key = host, `acks=all`), and sets `published_at` only after Kafka
+   confirms. If Kafka is down, alerts wait in the table and go out when it is back.
+3. The notifier consumes the event, inserts the emails into `notifications`, and commits its
+   Kafka offset only after that insert. A re-delivered event creates no duplicate emails
+   (unique index on `notifications(user_id, alert_id)`).
+
+Writing to the database and Kafka directly in one step could lose an alert (database commit
+succeeds, Kafka publish fails) or announce one that was never saved. The outbox avoids both.
+
+**Alert event format** (topic `cloudpulse.alerts`):
+
+```json
+{
+  "type": "alert.opened",
+  "alert_id": 8,
+  "host": "docker-host",
+  "metric": "cpu_percent",
+  "severity": "warning",
+  "threshold": 0.1,
+  "trigger_value": 19.9,
+  "unit": "percent",
+  "message": "cpu_percent on docker-host is 19.9 percent, at or above the warning threshold of 0.1 percent",
+  "triggered_at": "2026-12-20T08:53:01.911000+00:00"
+}
+```
 
 **Metric event format** (one message per metric per cycle):
 
@@ -97,13 +136,13 @@ If PostgreSQL is down, the consumer retries the same message until it is back, s
 skipped. Invalid messages are logged, counted (`messages_invalid`) and skipped.
 
 **Alert behaviour** (`backend/app/alerting.py`):
-- Level per (host, metric): `ok`, `warning` (value ≥ warning threshold), or `critical` (value ≥ critical threshold). Thresholds are inclusive and use the metric's own unit.
+- Level per reading: `ok`, `warning` (value ≥ warning threshold), or `critical` (value ≥ critical threshold). Thresholds are inclusive and use the metric's own unit.
+- **Flapping protection** (`ALERT_CONFIRM_COUNT`, default 3): the alert follows the level the **last 3 readings agree on**, not the newest reading alone. It raises (opens or escalates) only when all 3 are at least that high, and lowers (de-escalates or resolves) only when all 3 are below the current level. With readings every 10 s, an alert opens or closes about 20–30 s after the value crosses the threshold. Set it to 1 to react to every reading.
 - At most **one active alert** per host + metric (enforced by a partial unique index).
 - Same level again: the existing alert's `last_value`/`last_seen_at` is updated, and no duplicate is created.
 - Level changes (e.g. warning → critical): the old alert is resolved and a new one opens.
 - Back to ok: the alert is resolved.
-- Threshold changes apply from the next incoming event (≤ 10 s).
-- Known limitation: a value hovering right at a threshold can open/resolve repeatedly ("flapping"). See Optional extensions.
+- Threshold changes apply from the next incoming event (≤ 10 s). The last 3 stored readings are compared with the **new** thresholds, so after a big threshold change the alert can open or close at once.
 
 **Default demo thresholds:** CPU 70/90 %, memory 80/95 %, disk 80/95 %, network 50/100 MB/s
 (entered as bytes/s: 50000000 / 100000000).
@@ -136,7 +175,11 @@ project-final/
 │   │   ├── models.py            # event, threshold, sign-up/login validation
 │   │   ├── alerting.py          # pure alert rules
 │   │   ├── db.py                # PostgreSQL queries (parameterized)
-│   │   ├── consumer.py          # Kafka consumer thread
+│   │   ├── consumer.py          # Kafka consumer thread (metrics -> PostgreSQL)
+│   │   ├── alert_publisher.py   # outbox relay thread (new alerts -> Kafka cloudpulse.alerts)
+│   │   ├── notifier.py          # separate notifier service (cloudpulse.alerts -> emails)
+│   │   ├── notifications.py     # email building and SMTP sending
+│   │   ├── google_oauth.py      # Sign in with Google (OAuth 2.0 / OpenID Connect)
 │   │   └── schema.sql           # tables (metrics, alerts, thresholds, users, audit_log)
 │   ├── Dockerfile
 │   ├── .dockerignore
@@ -144,7 +187,10 @@ project-final/
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   └── tests/
-│       ├── test_alerting.py
+│       ├── test_alerting.py     # alert rules incl. flapping protection
+│       ├── test_alert_events.py # outbox publisher + notifier consumer
+│       ├── test_notifications.py
+│       ├── test_google.py
 │       ├── test_models.py
 │       ├── test_api.py
 │       └── test_auth.py         # sign-up, login, sessions, admin rules
@@ -298,9 +344,10 @@ redirect URI in Google Cloud to match.
 Each user decides in **Settings** whether to get alert emails at their account address,
 and whether for *warning and critical* or *critical only*. Emails are off by default.
 
-How it works: when an alert opens, the backend writes one row per subscribed user into the
-`notifications` table **in the same database transaction**, then a background worker sends
-them over SMTP. A failed send is retried up to 5 times (after 1, 2, 4 and 8 minutes) and
+How it works: when an alert opens, the backend publishes an `alert.opened` event to Kafka
+(see "Alert event flow" above). The separate **notifier** service consumes it, writes one row
+per subscribed user into the `notifications` table, and sends them over SMTP. Test emails from
+Settings go straight into that table and are sent by the notifier too. A failed send is retried up to 5 times (after 1, 2, 4 and 8 minutes) and
 the error is shown in Settings and Admin → System. A user gets at most one email per
 host + metric + severity every `NOTIFY_COOLDOWN_MINUTES` (15), so a value hovering around a
 threshold doesn't flood the inbox. An escalation from warning to critical still sends.
@@ -428,6 +475,12 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server localhost:9092 --describe --group cloudpulse-backend
 # LAG near 0 means the backend keeps up with the collector
+
+# Alert events (one message per opened alert) and the notifier's position:
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic cloudpulse.alerts --from-beginning --timeout-ms 5000
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group cloudpulse-notifier
 ```
 
 ### See rows in PostgreSQL
@@ -441,8 +494,8 @@ docker compose exec postgres psql -U cloudpulse -d cloudpulse -c \
 ### Trigger an alert (manual demo)
 ```bash
 bash scripts/trigger_alert.sh            # signs in as admin, sets CPU warning threshold to 0.1 %
-# wait 10-20 s: the dashboard shows a "Warning" alert, overall health turns Warning
-bash scripts/trigger_alert.sh --restore  # back to 70/90; the alert resolves on the next event
+# wait up to ~30 s: the dashboard shows a "Warning" alert, overall health turns Warning
+bash scripts/trigger_alert.sh --restore  # back to 70/90; resolves once 3 readings are below it
 ```
 You can do the same as an admin in **Admin → Thresholds**. For a "real" spike, you
 can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /dev/null"`
@@ -450,7 +503,7 @@ can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /d
 
 ### Unit tests and lint (no Docker needed)
 ```bash
-cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 79 tests
+cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 101 tests
 cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 6 tests
 cd frontend  && npm ci && npm run build
 ```
@@ -463,6 +516,7 @@ cd frontend  && npm ci && npm run build
 5. Run the `psql` query and show the row count growing.
 6. Sign out, sign in as the admin, lower the CPU threshold in Admin → Thresholds, and show the alert appear. Then restore it and show it resolve. Open Admin → Audit log to show the change was recorded, and Admin → Users to promote or disable the account from step 4.
 7. `docker compose stop postgres`: the dashboard shows an error, but the collector keeps publishing to Kafka. Run `docker compose start postgres` and the backend catches up from Kafka with no data lost. This shows why the event log matters.
+8. **Notifier catch-up (Kafka fan-out):** turn on email alerts in Settings, run `docker compose stop notifier`, then trigger an alert. The alert appears on the dashboard but no email arrives, and `kafka-consumer-groups.sh --describe --group cloudpulse-notifier` shows lag 1. Run `docker compose start notifier`: within ~10 s the email arrives (Mailpit at http://localhost:8025, or Gmail) and the lag drops to 0.
 
 ## 6. CI (GitHub Actions)
 
@@ -482,13 +536,13 @@ cd frontend  && npm ci && npm run build
   The sign-in rate limit is per email and in memory only. The site runs on plain HTTP locally, so
   set `COOKIE_SECURE=true` once it is behind HTTPS.
 - No data retention: metrics grow by about 35,000 rows/day (fine for a demo).
-- Alerts can flap around a threshold (no hysteresis), and there are no notifications.
+- Flapping protection only counts readings; a value that crosses the threshold every 3rd reading still keeps an alert open. Email is the only notification channel.
 - The dashboard polls every 5 s rather than using push (WebSocket/SSE).
 
 ## 8. Optional extensions (only after the MVP works)
 
-1. Alert hysteresis or "N consecutive readings" before opening/resolving an alert.
-2. Email/Slack/webhook notifications as a **second Kafka consumer group**, a good demo of fan-out.
+1. Slack or webhook notifications as a third consumer group on `cloudpulse.alerts`.
+2. Publish `alert.resolved` events too, and email when an alert clears.
 3. A retention job (e.g. delete metrics older than 7 days) or TimescaleDB.
 4. Monitoring several hosts (several Node Exporters, host selector in the UI).
 5. Server-Sent Events for live dashboard updates instead of polling.

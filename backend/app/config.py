@@ -12,6 +12,9 @@ class Settings:
     kafka_bootstrap_servers: str
     kafka_topic: str
     kafka_consumer_group: str
+    kafka_alerts_topic: str
+    notifier_consumer_group: str
+    alert_confirm_count: int
     stale_after_seconds: int
     start_consumer: bool
     jwt_secret: str
@@ -32,7 +35,7 @@ class Settings:
     smtp_from: str
     smtp_security: str  # "starttls", "ssl" or "none"
     notify_cooldown_minutes: int
-    start_notifier: bool
+    start_publisher: bool
 
     @property
     def google_enabled(self) -> bool:
@@ -64,6 +67,10 @@ def load_settings() -> Settings:
         kafka_bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
         kafka_topic=os.getenv("KAFKA_TOPIC", "cloudpulse.metrics"),
         kafka_consumer_group=os.getenv("KAFKA_CONSUMER_GROUP", "cloudpulse-backend"),
+        kafka_alerts_topic=os.getenv("KAFKA_ALERTS_TOPIC", "cloudpulse.alerts"),
+        notifier_consumer_group=os.getenv("NOTIFIER_CONSUMER_GROUP", "cloudpulse-notifier"),
+        # How many readings in a row must agree before an alert opens, escalates or closes.
+        alert_confirm_count=max(1, int(os.getenv("ALERT_CONFIRM_COUNT", "3"))),
         stale_after_seconds=int(os.getenv("STALE_AFTER_SECONDS", "60")),
         start_consumer=_bool("START_CONSUMER", "true"),
         jwt_secret=jwt_secret,
@@ -86,5 +93,5 @@ def load_settings() -> Settings:
         smtp_from=os.getenv("SMTP_FROM", "").strip(),
         smtp_security=os.getenv("SMTP_SECURITY", "starttls").strip().lower(),
         notify_cooldown_minutes=int(os.getenv("NOTIFY_COOLDOWN_MINUTES", "15")),
-        start_notifier=_bool("START_NOTIFIER", "true"),
+        start_publisher=_bool("START_PUBLISHER", "true"),
     )

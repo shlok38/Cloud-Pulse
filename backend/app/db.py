@@ -5,9 +5,10 @@ import time
 from pathlib import Path
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from .alerting import classify, plan_alert_action
+from .alerting import classify, confirmed_level, plan_alert_action
 from .models import MetricEvent
 from .notifications import build_alert_email
 
@@ -17,9 +18,9 @@ QUERY_TIMEOUT = 5.0  # seconds to wait for a pooled connection before failing wi
 
 
 class Database:
-    def __init__(self, url: str, *, email_enabled: bool = False, notify_cooldown_minutes: int = 15,
+    def __init__(self, url: str, *, alert_confirm_count: int = 3, notify_cooldown_minutes: int = 15,
                  app_base_url: str = "http://localhost:3000"):
-        self.email_enabled = email_enabled
+        self.alert_confirm_count = max(1, alert_confirm_count)
         self.notify_cooldown_minutes = notify_cooldown_minutes
         self.app_base_url = app_base_url
         self.pool = ConnectionPool(
@@ -98,7 +99,18 @@ class Database:
                 """,
                 (event.host, event.metric),
             ).fetchone()
-            action = plan_alert_action(active["severity"] if active else None, level)
+            # Flapping protection: decide from the last N readings, not just this one.
+            recent = conn.execute(
+                """
+                SELECT value FROM metrics WHERE host = %s AND metric = %s
+                ORDER BY collected_at DESC, id DESC LIMIT %s
+                """,
+                (event.host, event.metric, self.alert_confirm_count),
+            ).fetchall()
+            recent_levels = [classify(r["value"], th["warning"], th["critical"]) for r in recent]
+            active_severity = active["severity"] if active else None
+            target = confirmed_level(active_severity, recent_levels, self.alert_confirm_count)
+            action = plan_alert_action(active_severity, target)
 
             if action.update_existing:
                 conn.execute(
@@ -118,47 +130,103 @@ class Database:
                 threshold = th[action.open_new]
                 message = (f"{event.metric} on {event.host} is {event.value:g} {event.unit}, "
                            f"at or above the {action.open_new} threshold of {threshold:g} {event.unit}")
-                alert_id = conn.execute(
+                # published_at stays NULL: the alerts table doubles as an "outbox". The
+                # AlertPublisher thread sends unpublished alerts to Kafka after this commits.
+                conn.execute(
                     """
                     INSERT INTO alerts (host, metric, severity, threshold, trigger_value, last_value,
                                         unit, message, triggered_at, last_seen_at)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id
                     """,
                     (event.host, event.metric, action.open_new, threshold, event.value, event.value,
                      event.unit, message, event.collected_at, event.collected_at),
-                ).fetchone()["id"]
-                if self.email_enabled:
-                    self._queue_alert_emails(conn, alert_id, event, action.open_new, threshold)
+                )
             return {"inserted": True, "level": level, "alert": action.open_new}
 
-    def _queue_alert_emails(self, conn, alert_id: int, event: MetricEvent, severity: str,
-                            threshold: float) -> None:
-        """Queue one email per opted-in user, in the same transaction as the alert.
+    # ---------- alert outbox (backend -> Kafka topic cloudpulse.alerts) ----------
 
-        Skips users whose minimum severity is 'critical' when this is a warning, and users who
-        already got an email for the same host/metric/severity within the cooldown window
-        (stops a value that hovers around a threshold from flooding inboxes).
+    def unpublished_alerts(self, limit: int = 50) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT id, host, metric, severity, threshold, trigger_value, unit, message, triggered_at
+                FROM alerts WHERE published_at IS NULL ORDER BY id LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+
+    def mark_alerts_published(self, alert_ids: list[int]) -> None:
+        if not alert_ids:
+            return
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute("UPDATE alerts SET published_at = now() WHERE id = ANY(%s)", (alert_ids,))
+
+    # ---------- notifier service (reads cloudpulse.alerts, queues emails) ----------
+
+    def queue_alert_emails(self, alert: dict) -> int:
+        """Queue one email per opted-in user for an alert event. Returns how many were queued.
+
+        Safe to call twice for the same alert (Kafka re-delivery): the unique index on
+        (user_id, alert_id) turns repeats into no-ops. Skips users whose minimum severity is
+        'critical' when this is a warning, and users who already got an email for the same
+        host/metric/severity within the cooldown window (stops a flapping value flooding inboxes).
         """
         subject, body = build_alert_email(
-            host=event.host, metric=event.metric, severity=severity, value=event.value,
-            threshold=threshold, unit=event.unit, triggered_at=event.collected_at, base_url=self.app_base_url)
-        conn.execute(
-            """
-            INSERT INTO notifications (user_id, email, kind, alert_id, host, metric, severity, subject, body)
-            SELECT u.id, u.email, 'alert', %(alert_id)s, %(host)s, %(metric)s, %(severity)s, %(subject)s, %(body)s
-            FROM users u
-            WHERE u.is_active AND u.email_alerts
-              AND (u.alert_min_severity = 'warning' OR %(severity)s = 'critical')
-              AND NOT EXISTS (
-                  SELECT 1 FROM notifications n
-                  WHERE n.user_id = u.id AND n.kind = 'alert' AND n.host = %(host)s
-                    AND n.metric = %(metric)s AND n.severity = %(severity)s
-                    AND n.created_at > now() - make_interval(mins => %(cooldown)s))
-            """,
-            {"alert_id": alert_id, "host": event.host, "metric": event.metric, "severity": severity,
-             "subject": subject, "body": body, "cooldown": self.notify_cooldown_minutes},
-        )
+            host=alert["host"], metric=alert["metric"], severity=alert["severity"],
+            value=alert["trigger_value"], threshold=alert["threshold"], unit=alert["unit"],
+            triggered_at=alert["triggered_at"], base_url=self.app_base_url)
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO notifications (user_id, email, kind, alert_id, host, metric, severity, subject, body)
+                SELECT u.id, u.email, 'alert', %(alert_id)s, %(host)s, %(metric)s, %(severity)s,
+                       %(subject)s, %(body)s
+                FROM users u
+                WHERE u.is_active AND u.email_alerts
+                  AND (u.alert_min_severity = 'warning' OR %(severity)s = 'critical')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM notifications n
+                      WHERE n.user_id = u.id AND n.kind = 'alert' AND n.host = %(host)s
+                        AND n.metric = %(metric)s AND n.severity = %(severity)s
+                        AND n.alert_id <> %(alert_id)s
+                        AND n.created_at > now() - make_interval(mins => %(cooldown)s))
+                ON CONFLICT (user_id, alert_id) WHERE alert_id IS NOT NULL DO NOTHING
+                """,
+                {"alert_id": alert["id"], "host": alert["host"], "metric": alert["metric"],
+                 "severity": alert["severity"], "subject": subject, "body": body,
+                 "cooldown": self.notify_cooldown_minutes},
+            )
+            return cur.rowcount
+
+    def schema_ready(self) -> bool:
+        """True once the backend has created the tables this release needs."""
+        try:
+            with self.pool.connection(timeout=2) as conn:
+                conn.execute("SELECT published_at FROM alerts LIMIT 0")
+                conn.execute("SELECT name FROM service_status LIMIT 0")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def set_service_status(self, name: str, info: dict) -> None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute(
+                """
+                INSERT INTO service_status (name, last_seen, info) VALUES (%s, now(), %s)
+                ON CONFLICT (name) DO UPDATE SET last_seen = now(), info = EXCLUDED.info
+                """,
+                (name, Jsonb(info)),
+            )
+
+    def get_service_status(self, name: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT last_seen, info, EXTRACT(EPOCH FROM now() - last_seen)::float AS age_seconds
+                FROM service_status WHERE name = %s
+                """,
+                (name,),
+            ).fetchone()
 
     # ---------- read path (called by the REST API) ----------
 

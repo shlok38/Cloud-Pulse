@@ -116,3 +116,28 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notifications (next_attempt_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, created_at DESC);
+
+-- ---------- Alert events through Kafka (outbox) ----------
+-- New alerts start with published_at NULL; the backend's AlertPublisher sends them to the
+-- Kafka topic cloudpulse.alerts and then sets published_at. Alerts that existed before this
+-- column was added are marked as already published so they are not emailed again.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_name = 'alerts' AND column_name = 'published_at') THEN
+        ALTER TABLE alerts ADD COLUMN published_at TIMESTAMPTZ;
+        UPDATE alerts SET published_at = triggered_at;
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_alerts_unpublished ON alerts (id) WHERE published_at IS NULL;
+
+-- One email per user per alert, even if Kafka delivers the same alert event twice.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_user_alert
+    ON notifications (user_id, alert_id) WHERE alert_id IS NOT NULL;
+
+-- Heartbeat of separate services (the notifier), shown in Admin -> System.
+CREATE TABLE IF NOT EXISTS service_status (
+    name      TEXT PRIMARY KEY,
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    info      JSONB NOT NULL DEFAULT '{}'::jsonb
+);
