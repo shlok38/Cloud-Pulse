@@ -1,0 +1,524 @@
+"""CloudPulse REST API.
+
+Access rules:
+  public            GET /api/health, GET /api/auth/providers, POST /api/auth/signup|login|logout,
+                    GET /api/auth/google/login|callback
+  any signed-in     GET /api/auth/me, /api/status, /api/metrics/*, /api/alerts, /api/thresholds,
+                    GET/PUT /api/me/settings, GET /api/me/notifications, POST /api/me/notifications/test
+  admin only        PUT /api/thresholds/{metric}, everything under /api/admin/*
+"""
+
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+import jwt
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg_pool import PoolTimeout
+
+from . import google_oauth
+from .alerting import classify, overall_health
+from .auth import (
+    COOKIE_NAME,
+    DUMMY_HASH,
+    LoginRateLimiter,
+    create_token,
+    decode_token,
+    hash_password,
+    verify_password,
+)
+from .config import load_settings
+from .db import Database
+from .models import (
+    METRIC_UNITS,
+    LoginRequest,
+    MetricName,
+    SettingsUpdate,
+    SignupRequest,
+    ThresholdUpdate,
+    UserUpdate,
+    check_password_strength,
+    validate_threshold_for_metric,
+)
+from .notifications import EmailNotifier, build_test_email
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("cloudpulse.api")
+settings = load_settings()
+login_limiter = LoginRateLimiter(max_failures=5, window_seconds=300)
+
+
+def seed_admin(db: Database) -> None:
+    """Create the first admin from ADMIN_EMAIL / ADMIN_PASSWORD if that account doesn't exist yet."""
+    if not settings.admin_email or not settings.admin_password:
+        log.info("ADMIN_EMAIL/ADMIN_PASSWORD not set; no admin account seeded")
+        return
+    try:
+        check_password_strength(settings.admin_password)
+    except ValueError as exc:
+        log.error("ADMIN_PASSWORD rejected (%s); no admin account seeded", exc)
+        return
+    created = db.create_user(settings.admin_email, settings.admin_name,
+                             hash_password(settings.admin_password), role="admin")
+    if created:
+        db.add_audit("system", "admin_seeded", f"created admin {settings.admin_email}")
+        log.info("Seeded admin account %s", settings.admin_email)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db = Database(settings.database_url, email_enabled=settings.email_enabled,
+                  notify_cooldown_minutes=settings.notify_cooldown_minutes, app_base_url=settings.app_base_url)
+    db.open()
+    if db.init_schema_with_retry(attempts=10, delay=2):
+        try:
+            seed_admin(db)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not seed admin account: %s", exc)
+    app.state.db = db
+    app.state.consumer = None
+    if settings.start_consumer:
+        from .consumer import MetricConsumer  # imported here so tests need no Kafka
+
+        consumer = MetricConsumer(db, settings.kafka_bootstrap_servers,
+                                  settings.kafka_topic, settings.kafka_consumer_group)
+        consumer.start()
+        app.state.consumer = consumer
+    app.state.notifier = None
+    if settings.email_enabled and settings.start_notifier:
+        notifier = EmailNotifier(db, settings)
+        notifier.start()
+        app.state.notifier = notifier
+        log.info("Email alerts enabled via %s:%s", settings.smtp_host, settings.smtp_port)
+    else:
+        log.info("Email alerts disabled (set SMTP_HOST and SMTP_FROM to enable)")
+    log.info("Sign in with Google %s", "enabled" if settings.google_enabled else
+             "disabled (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable)")
+    yield
+    for worker in (app.state.consumer, app.state.notifier):
+        if worker:
+            worker.stop()
+            worker.join(timeout=5)
+    db.close()
+
+
+app = FastAPI(title="CloudPulse API", version="2.0.0", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- dependencies
+
+def get_db(request: Request) -> Database:
+    return request.app.state.db
+
+
+def get_current_user(request: Request, db: Database = Depends(get_db)) -> dict:
+    token = None
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
+    if not token:
+        token = request.cookies.get(COOKIE_NAME)
+    user_id = decode_token(token, settings.jwt_secret) if token else None
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Please sign in.",
+                            headers={"WWW-Authenticate": "Bearer"})
+    user = db.get_user_by_id(user_id)
+    if user is None or not user["is_active"]:
+        raise HTTPException(status_code=401, detail="Your account is disabled or no longer exists.")
+    return user
+
+
+def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    return user
+
+
+def consumer_stats(request: Request) -> dict:
+    consumer = getattr(request.app.state, "consumer", None)
+    if consumer is None:
+        return {"running": False, "note": "consumer disabled"}
+    return dict(consumer.stats)
+
+
+def public_user(user: dict) -> dict:
+    return {k: v for k, v in user.items() if k != "password_hash"}
+
+
+def start_session(response: Response, user: dict) -> dict:
+    token = create_token(user["id"], settings.jwt_secret, settings.jwt_expire_minutes)
+    response.set_cookie(
+        COOKIE_NAME, token,
+        max_age=settings.jwt_expire_minutes * 60,
+        httponly=True,                 # page JavaScript cannot read it
+        samesite="strict",             # not sent on requests from other sites
+        secure=settings.cookie_secure,  # set COOKIE_SECURE=true when served over HTTPS
+        path="/",
+    )
+    return {"user": public_user(user), "access_token": token, "token_type": "bearer",
+            "expires_in": settings.jwt_expire_minutes * 60}
+
+
+@app.exception_handler(psycopg.Error)
+@app.exception_handler(PoolTimeout)
+async def database_unavailable(_request: Request, exc: Exception):
+    log.warning("Database error: %s", exc)
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable. Try again shortly."})
+
+
+# ---------------------------------------------------------------- public
+
+@app.get("/api/health")
+def health(request: Request, db: Database = Depends(get_db)):
+    """Health of CloudPulse itself (API, database, Kafka consumer). Always 200."""
+    db_up = db.ping()
+    kafka = consumer_stats(request)
+    ok = db_up and kafka.get("running", False)
+    return {
+        "status": "ok" if ok else "degraded",
+        "database": "up" if db_up else "down",
+        "kafka_consumer": kafka,
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/auth/signup", status_code=201)
+def signup(body: SignupRequest, response: Response, db: Database = Depends(get_db)):
+    if not settings.allow_signup:
+        raise HTTPException(status_code=403, detail="Sign-up is disabled. Ask an administrator for an account.")
+    user = db.create_user(body.email, body.full_name, hash_password(body.password), role="user")
+    if user is None:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    db.add_audit(user["email"], "signup", "new user account")
+    return start_session(response, user)
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest, response: Response, db: Database = Depends(get_db)):
+    wait = login_limiter.retry_after(body.email)
+    if wait:
+        raise HTTPException(status_code=429, detail=f"Too many failed attempts. Try again in {wait} seconds.",
+                            headers={"Retry-After": str(wait)})
+    user = db.get_user_by_email(body.email)
+    stored_hash = user["password_hash"] if user and user["password_hash"] else DUMMY_HASH
+    password_ok = bool(user and user["password_hash"]) and verify_password(body.password, stored_hash)
+    if not user or not user["password_hash"]:
+        verify_password(body.password, DUMMY_HASH)  # same timing whether or not the account exists
+    if not user or not password_ok:
+        login_limiter.record_failure(body.email)
+        db.add_audit(body.email[:254], "login_failed", "wrong email or password")
+        raise HTTPException(status_code=401, detail="Incorrect email or password.")
+    if not user["is_active"]:
+        raise HTTPException(status_code=403, detail="This account has been disabled by an administrator.")
+    login_limiter.reset(body.email)
+    db.touch_login(user["id"])
+    db.add_audit(user["email"], "login", "")
+    return start_session(response, user)
+
+
+@app.get("/api/auth/providers")
+def auth_providers():
+    """Which sign-in options the login page should show."""
+    return {"password": True, "google": settings.google_enabled, "signup": settings.allow_signup}
+
+
+def _safe_next(path: str | None) -> str:
+    """Only allow redirects to our own pages (prevents open-redirect abuse)."""
+    if path and path.startswith("/") and not path.startswith("//") and "\\" not in path:
+        return path
+    return "/app"
+
+
+@app.get("/api/auth/google/login")
+def google_login(next: str | None = None):
+    if not settings.google_enabled:
+        return RedirectResponse(f"{settings.app_base_url}/login?error=google_not_configured", status_code=302)
+    state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    url = google_oauth.build_auth_url(settings.google_client_id, settings.google_redirect_uri, state, nonce)
+    response = RedirectResponse(url, status_code=302)
+    flow = jwt.encode({"state": state, "nonce": nonce, "next": _safe_next(next),
+                       "exp": datetime.now(timezone.utc) + timedelta(minutes=10)},
+                      settings.jwt_secret, algorithm="HS256")
+    # SameSite=Lax (not Strict): the cookie must come back on Google's redirect to our callback.
+    response.set_cookie(google_oauth.STATE_COOKIE, flow, max_age=600, httponly=True, samesite="lax",
+                        secure=settings.cookie_secure, path="/api/auth/google")
+    return response
+
+
+@app.get("/api/auth/google/callback")
+def google_callback(request: Request, code: str | None = None, state: str | None = None,
+                    error: str | None = None, db: Database = Depends(get_db)):
+    def fail(reason: str, detail: str = "") -> RedirectResponse:
+        if detail:
+            log.warning("Google sign-in failed (%s): %s", reason, detail)
+        resp = RedirectResponse(f"{settings.app_base_url}/login?error={reason}", status_code=302)
+        resp.delete_cookie(google_oauth.STATE_COOKIE, path="/api/auth/google")
+        return resp
+
+    if not settings.google_enabled:
+        return fail("google_not_configured")
+    if error:
+        return fail("google_cancelled", error)
+    try:
+        flow = jwt.decode(request.cookies.get(google_oauth.STATE_COOKIE, ""), settings.jwt_secret,
+                          algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return fail("google_state", "missing or expired state cookie")
+    if not code or not state or not secrets.compare_digest(state, flow.get("state", "")):
+        return fail("google_state", "state mismatch")
+
+    try:
+        token = google_oauth.exchange_code(code, settings.google_client_id, settings.google_client_secret,
+                                           settings.google_redirect_uri)
+        claims = google_oauth.verify_id_token(token, settings.google_client_id)
+    except google_oauth.GoogleAuthError as exc:
+        return fail("google_failed", str(exc))
+    if claims.get("nonce") != flow.get("nonce"):
+        return fail("google_failed", "nonce mismatch")
+    email = (claims.get("email") or "").strip().lower()
+    if not email or not claims.get("email_verified"):
+        return fail("google_unverified", "email missing or not verified")
+
+    sub = str(claims["sub"])
+    name = (claims.get("name") or email.split("@")[0]).strip()[:100]
+    picture = claims.get("picture")
+    action = "login_google"
+    user = db.get_user_by_google_sub(sub)
+    if user is None:
+        existing = db.get_user_by_email(email)
+        if existing:  # Google verified this email, so it's safe to link it to the existing account
+            user = db.link_google(existing["id"], sub, picture)
+            db.add_audit(email, "google_linked", "Google account linked to existing user")
+        elif not settings.allow_signup:
+            return fail("signup_disabled")
+        else:
+            user = db.create_google_user(email, name, sub, picture)
+            action = "signup_google"
+            if user is None:
+                return fail("google_failed", "could not create account")
+    if not user["is_active"]:
+        return fail("account_disabled")
+
+    db.touch_login(user["id"])
+    db.add_audit(user["email"], action, "")
+    response = RedirectResponse(f"{settings.app_base_url}{_safe_next(flow.get('next'))}", status_code=302)
+    response.delete_cookie(google_oauth.STATE_COOKIE, path="/api/auth/google")
+    start_session(response, user)
+    return response
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(COOKIE_NAME, path="/", samesite="strict", secure=settings.cookie_secure,
+                           httponly=True)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- signed-in users
+
+@app.get("/api/auth/me")
+def me(user: dict = Depends(get_current_user)):
+    return public_user(user)
+
+
+@app.get("/api/me/settings")
+def my_settings(user: dict = Depends(get_current_user)):
+    return {"email_alerts": user["email_alerts"], "alert_min_severity": user["alert_min_severity"],
+            "email": user["email"], "email_enabled": settings.email_enabled,
+            "cooldown_minutes": settings.notify_cooldown_minutes}
+
+
+@app.put("/api/me/settings")
+def update_my_settings(body: SettingsUpdate, db: Database = Depends(get_db),
+                       user: dict = Depends(get_current_user)):
+    updated = db.update_settings(user["id"], body.email_alerts, body.alert_min_severity)
+    db.add_audit(user["email"], "settings_updated",
+                 f"email_alerts={body.email_alerts}, min_severity={body.alert_min_severity}")
+    return {"email_alerts": updated["email_alerts"], "alert_min_severity": updated["alert_min_severity"],
+            "email": updated["email"], "email_enabled": settings.email_enabled,
+            "cooldown_minutes": settings.notify_cooldown_minutes}
+
+
+@app.get("/api/me/notifications")
+def my_notifications(limit: int = Query(20, ge=1, le=100), db: Database = Depends(get_db),
+                     user: dict = Depends(get_current_user)):
+    return {"notifications": db.list_user_notifications(user["id"], limit)}
+
+
+@app.post("/api/me/notifications/test", status_code=202)
+def send_test_email(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    if not settings.email_enabled:
+        raise HTTPException(status_code=503, detail="Email sending is not configured on this server.")
+    subject, body = build_test_email(user["full_name"], settings.app_base_url)
+    if not db.queue_test_email(user, subject, body):
+        raise HTTPException(status_code=429, detail="You can send one test email per minute.")
+    return {"queued": True, "to": user["email"]}
+
+
+@app.get("/api/status")
+def status(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+    """Health of the MONITORED infrastructure: latest value + level for each metric."""
+    now = datetime.now(timezone.utc)
+    latest = db.latest_metrics()
+    thresholds = {t["metric"]: t for t in db.get_thresholds()}
+    hosts = sorted({row["host"] for row in latest})
+    by_key = {(row["host"], row["metric"]): row for row in latest}
+
+    metrics = []
+    for host in hosts:
+        for metric, unit in METRIC_UNITS.items():
+            row = by_key.get((host, metric))
+            th = thresholds.get(metric)
+            if row is None:
+                metrics.append({"host": host, "metric": metric, "unit": unit, "value": None,
+                                "source": None, "collected_at": None, "age_seconds": None,
+                                "stale": True, "level": "unknown",
+                                "warning": th["warning"] if th else None,
+                                "critical": th["critical"] if th else None})
+                continue
+            age = (now - row["collected_at"]).total_seconds()
+            stale = age > settings.stale_after_seconds
+            level = "unknown" if stale or th is None else classify(row["value"], th["warning"],
+                                                                   th["critical"])
+            metrics.append({**row, "age_seconds": round(age, 1), "stale": stale, "level": level,
+                            "warning": th["warning"] if th else None,
+                            "critical": th["critical"] if th else None})
+
+    return {
+        "overall": overall_health([m["level"] for m in metrics]),
+        "hosts": hosts,
+        "metrics": metrics,
+        "stale_after_seconds": settings.stale_after_seconds,
+        "message": None if metrics else "No metrics received yet. Is the collector running?",
+        "generated_at": now.isoformat(),
+    }
+
+
+@app.get("/api/metrics/latest")
+def metrics_latest(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+    return {"metrics": db.latest_metrics()}
+
+
+@app.get("/api/metrics/history")
+def metrics_history(
+    metric: MetricName,
+    minutes: int = Query(30, ge=1, le=1440, description="Look-back window in minutes"),
+    limit: int = Query(500, ge=1, le=5000),
+    db: Database = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    points = db.history(metric, minutes, limit)
+    return {"metric": metric, "unit": METRIC_UNITS[metric], "minutes": minutes,
+            "count": len(points), "points": points}
+
+
+@app.get("/api/metrics/count")
+def metrics_count(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+    return {"stored_metrics": db.count_metrics()}
+
+
+@app.get("/api/alerts")
+def alerts(
+    status: Literal["active", "resolved", "all"] = "all",
+    limit: int = Query(50, ge=1, le=500),
+    db: Database = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    rows = db.list_alerts(status, limit)
+    return {"status": status, "count": len(rows), "alerts": rows}
+
+
+@app.get("/api/thresholds")
+def get_thresholds(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+    return {"thresholds": db.get_thresholds()}
+
+
+# ---------------------------------------------------------------- admin only
+
+@app.put("/api/thresholds/{metric}")
+def put_threshold(metric: str, body: ThresholdUpdate, db: Database = Depends(get_db),
+                  admin: dict = Depends(require_admin)):
+    try:
+        validate_threshold_for_metric(metric, body)
+    except ValueError as exc:
+        status_code = 404 if "unknown metric" in str(exc) else 422
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    row = db.update_threshold(metric, body.warning, body.critical)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No threshold row for '{metric}'")
+    db.add_audit(admin["email"], "threshold_updated",
+                 f"{metric}: warning={body.warning:g}, critical={body.critical:g}")
+    return row
+
+
+@app.get("/api/admin/users")
+def admin_list_users(db: Database = Depends(get_db), _admin: dict = Depends(require_admin)):
+    return {"users": db.list_users()}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: int, body: UserUpdate, db: Database = Depends(get_db),
+                      admin: dict = Depends(require_admin)):
+    target = db.get_user_by_id(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    removes_admin = target["role"] == "admin" and target["is_active"] and (
+        body.role == "user" or body.is_active is False)
+    if target["id"] == admin["id"] and removes_admin:
+        raise HTTPException(status_code=400,
+                            detail="You cannot remove your own admin access or disable your own account.")
+    if removes_admin and db.count_active_admins() <= 1:
+        raise HTTPException(status_code=400, detail="At least one active administrator must remain.")
+    updated = db.update_user(user_id, body.role, body.is_active)
+    changes = ", ".join(f"{k}={v}" for k, v in body.model_dump(exclude_none=True).items())
+    db.add_audit(admin["email"], "user_updated", f"{target['email']}: {changes}")
+    return updated
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, db: Database = Depends(get_db), admin: dict = Depends(require_admin)):
+    target = db.get_user_by_id(user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if target["id"] == admin["id"]:
+        raise HTTPException(status_code=400, detail="You cannot delete your own account.")
+    if target["role"] == "admin" and target["is_active"] and db.count_active_admins() <= 1:
+        raise HTTPException(status_code=400, detail="At least one active administrator must remain.")
+    db.delete_user(user_id)
+    db.add_audit(admin["email"], "user_deleted", target["email"])
+    return {"ok": True}
+
+
+@app.get("/api/admin/audit")
+def admin_audit(limit: int = Query(100, ge=1, le=1000), db: Database = Depends(get_db),
+                _admin: dict = Depends(require_admin)):
+    return {"entries": db.list_audit(limit)}
+
+
+@app.get("/api/admin/system")
+def admin_system(request: Request, db: Database = Depends(get_db), _admin: dict = Depends(require_admin)):
+    return {
+        "database": "up" if db.ping() else "down",
+        "kafka_consumer": consumer_stats(request),
+        "kafka_topic": settings.kafka_topic,
+        "kafka_consumer_group": settings.kafka_consumer_group,
+        "stats": db.system_stats(),
+        "signup_enabled": settings.allow_signup,
+        "google_enabled": settings.google_enabled,
+        "email": {
+            "enabled": settings.email_enabled,
+            "smtp_host": settings.smtp_host or None,
+            "smtp_port": settings.smtp_port,
+            "from": settings.smtp_from or None,
+            "worker": dict(request.app.state.notifier.stats) if getattr(request.app.state, "notifier", None)
+            else {"running": False},
+            "queue": db.notification_stats(),
+            "cooldown_minutes": settings.notify_cooldown_minutes,
+        },
+        "session_minutes": settings.jwt_expire_minutes,
+        "time": datetime.now(timezone.utc).isoformat(),
+    }

@@ -1,0 +1,96 @@
+# OPTIONAL DEMONSTRATION. Images are built locally and loaded into the cluster (see k8s/README.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: collector
+  namespace: cloudpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: collector }
+  template:
+    metadata:
+      labels: { app: collector }
+    spec:
+      containers:
+        - name: collector
+          image: cloudpulse-mvp-collector:latest
+          imagePullPolicy: IfNotPresent
+          envFrom: [{ configMapRef: { name: cloudpulse-config } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: cloudpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: backend }
+  template:
+    metadata:
+      labels: { app: backend }
+    spec:
+      containers:
+        - name: backend
+          image: cloudpulse-mvp-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8000 }]
+          envFrom:
+            - configMapRef: { name: cloudpulse-config }
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: DATABASE_URL } }
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: JWT_SECRET } }
+            - name: ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: ADMIN_PASSWORD } }
+            - name: GOOGLE_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: GOOGLE_CLIENT_ID } }
+            - name: GOOGLE_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: GOOGLE_CLIENT_SECRET } }
+            - name: SMTP_USERNAME
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: SMTP_USERNAME } }
+            - name: SMTP_PASSWORD
+              valueFrom: { secretKeyRef: { name: cloudpulse-secret, key: SMTP_PASSWORD } }
+          readinessProbe:
+            httpGet: { path: /api/health, port: 8000 }
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: cloudpulse
+spec:
+  selector: { app: backend }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: cloudpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: frontend }
+  template:
+    metadata:
+      labels: { app: frontend }
+    spec:
+      containers:
+        - name: frontend
+          image: cloudpulse-mvp-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: cloudpulse
+spec:
+  type: NodePort
+  selector: { app: frontend }
+  ports: [{ port: 80, targetPort: 80, nodePort: 30080 }]

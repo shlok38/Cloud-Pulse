@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# End-to-end check of a running stack:  Prometheus -> collector -> Kafka -> backend -> PostgreSQL -> API,
+# plus login/role checks.
+# Usage (after `docker compose up -d --build`):   bash scripts/smoke_test.sh
+# Works in Linux/macOS shells and Git Bash on Windows. Requires curl.
+# Signs in with ADMIN_EMAIL / ADMIN_PASSWORD (defaults match .env.example).
+set -euo pipefail
+
+API="${API_URL:-http://localhost:8000}"
+UI="${UI_URL:-http://localhost:3000}"
+TIMEOUT="${SMOKE_TIMEOUT:-180}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@cloudpulse.local}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-ChangeMe123}"
+
+pass() { echo "  [PASS] $1"; }
+fail() { echo "  [FAIL] $1"; exit 1; }
+
+wait_for() {  # wait_for <description> <command...>
+  local desc="$1"; shift
+  local waited=0
+  until "$@" > /dev/null 2>&1; do
+    if [ "$waited" -ge "$TIMEOUT" ]; then fail "$desc (timed out after ${TIMEOUT}s)"; fi
+    sleep 5; waited=$((waited + 5))
+  done
+  pass "$desc"
+}
+
+code_of() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+echo "1) Services"
+wait_for "backend /api/health reachable" curl -fsS "$API/api/health"
+wait_for "website served on $UI" curl -fsS "$UI/"
+wait_for "website proxies /api to backend" curl -fsS "$UI/api/health"
+wait_for "Prometheus ready" curl -fsS "http://localhost:${PROMETHEUS_PORT:-9090}/-/ready"
+
+echo "2) Authentication"
+[ "$(code_of "$API/api/status")" = "401" ] && pass "data endpoints need a login (401)" || fail "expected 401 without login"
+LOGIN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}")
+TOKEN=$(echo "$LOGIN" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+[ -n "$TOKEN" ] && pass "admin login works ($ADMIN_EMAIL)" || fail "admin login failed: $LOGIN"
+AUTH=(-H "Authorization: Bearer $TOKEN")
+[ "$(code_of "${AUTH[@]}" "$API/api/admin/users")" = "200" ] && pass "admin can open /api/admin/users" \
+  || fail "admin could not list users"
+
+SUFFIX="$(date +%s)$RANDOM"
+VIEWER_EMAIL="smoke-$SUFFIX@example.com"
+SIGNUP=$(curl -s -X POST "$API/api/auth/signup" -H 'Content-Type: application/json' \
+  -d "{\"full_name\":\"Smoke Test\",\"email\":\"$VIEWER_EMAIL\",\"password\":\"SmokeTest123\"}")
+VTOKEN=$(echo "$SIGNUP" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+VIEWER_ID=$(echo "$SIGNUP" | sed -n 's/.*"user":{"id":\([0-9]*\).*/\1/p')
+[ -n "$VTOKEN" ] && pass "sign-up creates a user and session" || fail "sign-up failed: $SIGNUP"
+[ "$(code_of -H "Authorization: Bearer $VTOKEN" "$API/api/status")" = "200" ] && pass "user can view status" \
+  || fail "user could not view status"
+[ "$(code_of -H "Authorization: Bearer $VTOKEN" "$API/api/admin/users")" = "403" ] \
+  && pass "user is blocked from the admin API (403)" || fail "user reached the admin API"
+
+echo "3) Data flow"
+has_history() { curl -fsS "${AUTH[@]}" "$API/api/metrics/history?metric=cpu_percent&minutes=10" | grep -q '"count":[1-9]'; }
+wait_for "cpu_percent history stored (event went through Kafka into PostgreSQL)" has_history
+consumed() { curl -fsS "$API/api/health" | grep -Eq '"messages_consumed":[1-9]'; }
+wait_for "Kafka consumer has consumed messages" consumed
+
+echo "4) Kafka topic contains events"
+# MSYS_NO_PATHCONV=1 stops Git Bash (Windows) from rewriting /opt/... into a Windows path.
+MSG=$(MSYS_NO_PATHCONV=1 docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic cloudpulse.metrics --from-beginning \
+  --max-messages 1 --timeout-ms 20000 2>/dev/null || true)
+echo "$MSG" | grep -q '"metric"' && pass "read an event from topic cloudpulse.metrics" || fail "no event read from Kafka"
+
+echo "5) PostgreSQL has rows"
+ROWS=$(docker compose exec -T postgres psql -U "${POSTGRES_USER:-cloudpulse}" -d "${POSTGRES_DB:-cloudpulse}" \
+  -tAc "SELECT count(*) FROM metrics")
+[ "${ROWS//[^0-9]/}" -gt 0 ] && pass "metrics table has ${ROWS//[^0-9]/} rows" || fail "metrics table is empty"
+
+echo "6) Threshold validation"
+CODE=$(code_of "${AUTH[@]}" -X PUT "$API/api/thresholds/cpu_percent" \
+  -H 'Content-Type: application/json' -d '{"warning": 90, "critical": 10}')
+[ "$CODE" = "422" ] && pass "invalid threshold rejected with 422" || fail "expected 422, got $CODE"
+
+echo "7) Email alerts (via the local Mailpit inbox)"
+MAILPIT="${MAILPIT_URL:-http://localhost:${MAILPIT_PORT:-8025}}"
+SMTP_IN_USE=$(curl -fsS "${AUTH[@]}" "$API/api/admin/system" | sed -n 's/.*"smtp_host":"\([^"]*\)".*/\1/p')
+if [ "$SMTP_IN_USE" != "mailpit" ]; then
+  echo "  [SKIP] email is sent through '$SMTP_IN_USE', not Mailpit; not emailing $ADMIN_EMAIL from a real mailbox"
+elif curl -fsS "$MAILPIT/api/v1/info" > /dev/null 2>&1; then
+  [ "$(code_of "${AUTH[@]}" -X PUT "$API/api/me/settings" -H 'Content-Type: application/json' \
+      -d '{"email_alerts": true, "alert_min_severity": "warning"}')" = "200" ] \
+    && pass "admin turned on email alerts" || fail "could not update email settings"
+  CODE=$(code_of "${AUTH[@]}" -X POST "$API/api/me/notifications/test")
+  case "$CODE" in
+    202) pass "test email queued" ;;
+    429) pass "test email already queued in the last minute (rate limit works)" ;;
+    *) fail "test email request returned $CODE" ;;
+  esac
+  got_mail() { curl -fsS "$MAILPIT/api/v1/search?query=subject:%22CloudPulse%22%20to:$ADMIN_EMAIL" | grep -q 'Test email'; }
+  wait_for "test email delivered to Mailpit for $ADMIN_EMAIL" got_mail
+else
+  echo "  [SKIP] Mailpit not reachable at $MAILPIT (using a real SMTP server?)"
+fi
+
+echo "8) Clean up"
+if [ -n "$VIEWER_ID" ]; then
+  [ "$(code_of "${AUTH[@]}" -X DELETE "$API/api/admin/users/$VIEWER_ID")" = "200" ] \
+    && pass "admin deleted the smoke-test user" || fail "could not delete smoke-test user"
+fi
+
+echo "All smoke checks passed."

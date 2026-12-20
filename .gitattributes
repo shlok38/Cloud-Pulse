@@ -1,0 +1,4 @@
+# Keep shell scripts and config with LF endings so they work inside Linux containers
+# even when the repo is cloned on Windows.
+* text=auto eol=lf
+*.ps1 text eol=crlf

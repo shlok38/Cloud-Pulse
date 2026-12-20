@@ -1,0 +1,447 @@
+"""PostgreSQL access. All queries use parameters (%s), never string formatting."""
+
+import logging
+import time
+from pathlib import Path
+
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from .alerting import classify, plan_alert_action
+from .models import MetricEvent
+from .notifications import build_alert_email
+
+log = logging.getLogger("cloudpulse.db")
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+QUERY_TIMEOUT = 5.0  # seconds to wait for a pooled connection before failing with 503
+
+
+class Database:
+    def __init__(self, url: str, *, email_enabled: bool = False, notify_cooldown_minutes: int = 15,
+                 app_base_url: str = "http://localhost:3000"):
+        self.email_enabled = email_enabled
+        self.notify_cooldown_minutes = notify_cooldown_minutes
+        self.app_base_url = app_base_url
+        self.pool = ConnectionPool(
+            url,
+            min_size=1,
+            max_size=5,
+            open=False,
+            kwargs={"row_factory": dict_row, "options": "-c TimeZone=UTC", "connect_timeout": 5},
+        )
+
+    def open(self) -> None:
+        self.pool.open(wait=False)
+
+    def close(self) -> None:
+        self.pool.close()
+
+    # ---------- setup ----------
+
+    def init_schema(self) -> None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    def init_schema_with_retry(self, attempts: int = 15, delay: float = 2.0) -> bool:
+        for attempt in range(1, attempts + 1):
+            try:
+                self.init_schema()
+                log.info("Database schema ready")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Database not ready (attempt %d/%d): %s", attempt, attempts, exc)
+                time.sleep(delay)
+        return False
+
+    def ping(self) -> bool:
+        try:
+            with self.pool.connection(timeout=2) as conn:
+                conn.execute("SELECT 1")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ---------- write path (called by the Kafka consumer) ----------
+
+    def store_event(self, event: MetricEvent) -> dict:
+        """Insert one metric and update alerts, in a single transaction.
+
+        Returns {"inserted": bool, "level": str|None, "alert": str|None}.
+        Duplicate event_ids (Kafka re-delivery) are ignored.
+        """
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute(
+                """
+                INSERT INTO metrics (event_id, host, metric, value, unit, source, collected_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id) DO NOTHING
+                RETURNING id
+                """,
+                (event.event_id, event.host, event.metric, event.value, event.unit,
+                 event.source, event.collected_at),
+            ).fetchone()
+            if row is None:
+                return {"inserted": False, "level": None, "alert": None}
+
+            th = conn.execute(
+                "SELECT warning, critical FROM thresholds WHERE metric = %s", (event.metric,)
+            ).fetchone()
+            if th is None:
+                return {"inserted": True, "level": None, "alert": None}
+
+            level = classify(event.value, th["warning"], th["critical"])
+            active = conn.execute(
+                """
+                SELECT id, severity FROM alerts
+                WHERE host = %s AND metric = %s AND status = 'active'
+                FOR UPDATE
+                """,
+                (event.host, event.metric),
+            ).fetchone()
+            action = plan_alert_action(active["severity"] if active else None, level)
+
+            if action.update_existing:
+                conn.execute(
+                    "UPDATE alerts SET last_value = %s, last_seen_at = %s WHERE id = %s",
+                    (event.value, event.collected_at, active["id"]),
+                )
+            if action.resolve_existing:
+                conn.execute(
+                    """
+                    UPDATE alerts SET status = 'resolved', resolved_at = %s,
+                                      last_value = %s, last_seen_at = %s
+                    WHERE id = %s
+                    """,
+                    (event.collected_at, event.value, event.collected_at, active["id"]),
+                )
+            if action.open_new:
+                threshold = th[action.open_new]
+                message = (f"{event.metric} on {event.host} is {event.value:g} {event.unit}, "
+                           f"at or above the {action.open_new} threshold of {threshold:g} {event.unit}")
+                alert_id = conn.execute(
+                    """
+                    INSERT INTO alerts (host, metric, severity, threshold, trigger_value, last_value,
+                                        unit, message, triggered_at, last_seen_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (event.host, event.metric, action.open_new, threshold, event.value, event.value,
+                     event.unit, message, event.collected_at, event.collected_at),
+                ).fetchone()["id"]
+                if self.email_enabled:
+                    self._queue_alert_emails(conn, alert_id, event, action.open_new, threshold)
+            return {"inserted": True, "level": level, "alert": action.open_new}
+
+    def _queue_alert_emails(self, conn, alert_id: int, event: MetricEvent, severity: str,
+                            threshold: float) -> None:
+        """Queue one email per opted-in user, in the same transaction as the alert.
+
+        Skips users whose minimum severity is 'critical' when this is a warning, and users who
+        already got an email for the same host/metric/severity within the cooldown window
+        (stops a value that hovers around a threshold from flooding inboxes).
+        """
+        subject, body = build_alert_email(
+            host=event.host, metric=event.metric, severity=severity, value=event.value,
+            threshold=threshold, unit=event.unit, triggered_at=event.collected_at, base_url=self.app_base_url)
+        conn.execute(
+            """
+            INSERT INTO notifications (user_id, email, kind, alert_id, host, metric, severity, subject, body)
+            SELECT u.id, u.email, 'alert', %(alert_id)s, %(host)s, %(metric)s, %(severity)s, %(subject)s, %(body)s
+            FROM users u
+            WHERE u.is_active AND u.email_alerts
+              AND (u.alert_min_severity = 'warning' OR %(severity)s = 'critical')
+              AND NOT EXISTS (
+                  SELECT 1 FROM notifications n
+                  WHERE n.user_id = u.id AND n.kind = 'alert' AND n.host = %(host)s
+                    AND n.metric = %(metric)s AND n.severity = %(severity)s
+                    AND n.created_at > now() - make_interval(mins => %(cooldown)s))
+            """,
+            {"alert_id": alert_id, "host": event.host, "metric": event.metric, "severity": severity,
+             "subject": subject, "body": body, "cooldown": self.notify_cooldown_minutes},
+        )
+
+    # ---------- read path (called by the REST API) ----------
+
+    def latest_metrics(self) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT DISTINCT ON (host, metric)
+                       host, metric, value, unit, source, collected_at
+                FROM metrics
+                ORDER BY host, metric, collected_at DESC
+                """
+            ).fetchall()
+
+    def history(self, metric: str, minutes: int, limit: int) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT host, value, unit, source, collected_at FROM (
+                    SELECT host, value, unit, source, collected_at
+                    FROM metrics
+                    WHERE metric = %s AND collected_at >= now() - make_interval(mins => %s)
+                    ORDER BY collected_at DESC
+                    LIMIT %s
+                ) recent
+                ORDER BY collected_at ASC
+                """,
+                (metric, minutes, limit),
+            ).fetchall()
+
+    def list_alerts(self, status: str, limit: int) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            if status == "all":
+                return conn.execute(
+                    "SELECT * FROM alerts ORDER BY triggered_at DESC, id DESC LIMIT %s", (limit,)
+                ).fetchall()
+            return conn.execute(
+                "SELECT * FROM alerts WHERE status = %s ORDER BY triggered_at DESC, id DESC LIMIT %s",
+                (status, limit),
+            ).fetchall()
+
+    def get_thresholds(self) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                "SELECT metric, unit, warning, critical, updated_at FROM thresholds ORDER BY metric"
+            ).fetchall()
+
+    def update_threshold(self, metric: str, warning: float, critical: float) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                UPDATE thresholds SET warning = %s, critical = %s, updated_at = now()
+                WHERE metric = %s
+                RETURNING metric, unit, warning, critical, updated_at
+                """,
+                (warning, critical, metric),
+            ).fetchone()
+
+    def count_metrics(self) -> int:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute("SELECT count(*) AS n FROM metrics").fetchone()["n"]
+
+    def system_stats(self) -> dict:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT (SELECT count(*) FROM metrics)                          AS metrics,
+                       (SELECT min(collected_at) FROM metrics)                 AS first_metric_at,
+                       (SELECT max(collected_at) FROM metrics)                 AS last_metric_at,
+                       (SELECT count(*) FROM alerts)                           AS alerts_total,
+                       (SELECT count(*) FROM alerts WHERE status = 'active')   AS alerts_active,
+                       (SELECT count(*) FROM users)                            AS users_total,
+                       (SELECT count(*) FROM users WHERE role = 'admin')       AS admins,
+                       pg_size_pretty(pg_database_size(current_database()))    AS database_size
+                """
+            ).fetchone()
+
+    # ---------- users ----------
+
+    USER_COLUMNS = ("id, email, full_name, role, is_active, created_at, last_login_at, avatar_url, "
+                    "email_alerts, alert_min_severity, "
+                    "(password_hash IS NOT NULL) AS has_password, (google_sub IS NOT NULL) AS google_linked")
+
+    def create_user(self, email: str, full_name: str, password_hash: str, role: str = "user") -> dict | None:
+        """Returns the new user, or None if the email is already registered."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                INSERT INTO users (email, full_name, password_hash, role)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT ((lower(email))) DO NOTHING
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (email, full_name, password_hash, role),
+            ).fetchone()
+
+    def get_user_by_email(self, email: str) -> dict | None:
+        """Includes password_hash: only for the login check."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"SELECT {self.USER_COLUMNS}, password_hash FROM users WHERE lower(email) = lower(%s)",
+                (email,),
+            ).fetchone()
+
+    def get_user_by_id(self, user_id: int) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"SELECT {self.USER_COLUMNS} FROM users WHERE id = %s", (user_id,)
+            ).fetchone()
+
+    def list_users(self) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"SELECT {self.USER_COLUMNS} FROM users ORDER BY created_at, id"
+            ).fetchall()
+
+    def update_user(self, user_id: int, role: str | None, is_active: bool | None) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                UPDATE users SET role = COALESCE(%s, role), is_active = COALESCE(%s, is_active)
+                WHERE id = %s
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (role, is_active, user_id),
+            ).fetchone()
+
+    def delete_user(self, user_id: int) -> bool:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute("DELETE FROM users WHERE id = %s", (user_id,)).rowcount > 0
+
+    def count_active_admins(self) -> int:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                "SELECT count(*) AS n FROM users WHERE role = 'admin' AND is_active"
+            ).fetchone()["n"]
+
+    def touch_login(self, user_id: int) -> None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute("UPDATE users SET last_login_at = now() WHERE id = %s", (user_id,))
+
+    # ---------- Google accounts ----------
+
+    def get_user_by_google_sub(self, sub: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"SELECT {self.USER_COLUMNS} FROM users WHERE google_sub = %s", (sub,)
+            ).fetchone()
+
+    def link_google(self, user_id: int, sub: str, avatar_url: str | None) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                UPDATE users SET google_sub = %s, avatar_url = COALESCE(%s, avatar_url)
+                WHERE id = %s
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (sub, avatar_url, user_id),
+            ).fetchone()
+
+    def create_google_user(self, email: str, full_name: str, sub: str, avatar_url: str | None) -> dict | None:
+        """New account without a password. None if the email is already registered."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                INSERT INTO users (email, full_name, password_hash, role, google_sub, avatar_url)
+                VALUES (%s, %s, NULL, 'user', %s, %s)
+                ON CONFLICT ((lower(email))) DO NOTHING
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (email, full_name, sub, avatar_url),
+            ).fetchone()
+
+    # ---------- per-user settings and notifications ----------
+
+    def update_settings(self, user_id: int, email_alerts: bool, alert_min_severity: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                UPDATE users SET email_alerts = %s, alert_min_severity = %s WHERE id = %s
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (email_alerts, alert_min_severity, user_id),
+            ).fetchone()
+
+    def queue_test_email(self, user: dict, subject: str, body: str, min_interval_seconds: int = 60) -> bool:
+        """Queue a test email. False if the user already asked for one within the interval."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO notifications (user_id, email, kind, subject, body)
+                SELECT %(id)s, %(email)s, 'test', %(subject)s, %(body)s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM notifications
+                    WHERE user_id = %(id)s AND kind = 'test'
+                      AND created_at > now() - make_interval(secs => %(secs)s))
+                RETURNING id
+                """,
+                {"id": user["id"], "email": user["email"], "subject": subject, "body": body,
+                 "secs": min_interval_seconds},
+            ).fetchone()
+            return row is not None
+
+    def list_user_notifications(self, user_id: int, limit: int) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT id, kind, subject, email, status, attempts, last_error, created_at, sent_at
+                FROM notifications WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT %s
+                """,
+                (user_id, limit),
+            ).fetchall()
+
+    def claim_notifications(self, limit: int) -> list[dict]:
+        """Mark up to `limit` due emails as 'sending' and return them (safe with several workers)."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                UPDATE notifications SET status = 'sending', attempts = attempts + 1
+                WHERE id IN (
+                    SELECT id FROM notifications
+                    WHERE status = 'pending' AND next_attempt_at <= now()
+                    ORDER BY id LIMIT %s
+                    FOR UPDATE SKIP LOCKED)
+                RETURNING id, email, subject, body, attempts, created_at
+                """,
+                (limit,),
+            ).fetchall()
+
+    def mark_notification_sent(self, notification_id: int) -> None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute(
+                "UPDATE notifications SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = %s",
+                (notification_id,),
+            )
+
+    def mark_notification_failed(self, notification_id: int, error: str, attempts: int, max_attempts: int) -> None:
+        """Retry later with growing delays (1, 2, 4, 8 min), or give up after max_attempts."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute(
+                """
+                UPDATE notifications
+                SET status = CASE WHEN %(attempts)s >= %(max)s THEN 'failed' ELSE 'pending' END,
+                    last_error = %(error)s,
+                    next_attempt_at = now() + make_interval(mins => power(2, %(attempts)s - 1)::int)
+                WHERE id = %(id)s
+                """,
+                {"attempts": attempts, "max": max_attempts, "error": error[:500], "id": notification_id},
+            )
+
+    def reset_stuck_notifications(self) -> None:
+        """Emails left in 'sending' (backend stopped mid-send) go back to the queue."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute("UPDATE notifications SET status = 'pending' WHERE status = 'sending'")
+
+    def notification_stats(self) -> dict:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            row = conn.execute(
+                """
+                SELECT count(*) FILTER (WHERE status = 'pending')  AS pending,
+                       count(*) FILTER (WHERE status = 'sent')     AS sent,
+                       count(*) FILTER (WHERE status = 'failed')   AS failed,
+                       (SELECT count(*) FROM users WHERE email_alerts AND is_active) AS subscribers,
+                       (SELECT last_error FROM notifications WHERE last_error IS NOT NULL
+                        ORDER BY id DESC LIMIT 1) AS last_error
+                FROM notifications
+                """
+            ).fetchone()
+            return dict(row)
+
+    # ---------- audit log ----------
+
+    def add_audit(self, actor_email: str | None, action: str, detail: str = "") -> None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            conn.execute(
+                "INSERT INTO audit_log (actor_email, action, detail) VALUES (%s, %s, %s)",
+                (actor_email, action, detail[:500]),
+            )
+
+    def list_audit(self, limit: int) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                "SELECT id, actor_email, action, detail, created_at FROM audit_log "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                (limit,),
+            ).fetchall()

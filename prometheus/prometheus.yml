@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Host metrics used by the CloudPulse collector (job="node" is referenced in its queries).
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # Optional: only reachable when started with `--profile extras`.
+  # Shows as DOWN in Prometheus otherwise, which is expected and harmless.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]

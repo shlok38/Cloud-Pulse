@@ -1,0 +1,53 @@
+# OPTIONAL DEMONSTRATION - not needed to run CloudPulse (use Docker Compose for that).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cloudpulse
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cloudpulse-config
+  namespace: cloudpulse
+data:
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_TOPIC: "cloudpulse.metrics"
+  KAFKA_CONSUMER_GROUP: "cloudpulse-backend"
+  PROMETHEUS_URL: "http://prometheus:9090"
+  COLLECTOR_MODE: "prometheus"
+  COLLECT_INTERVAL_SECONDS: "10"
+  MONITORED_HOST: "k8s-node"
+  STALE_AFTER_SECONDS: "60"
+  POSTGRES_DB: "cloudpulse"
+  POSTGRES_USER: "cloudpulse"
+  JWT_EXPIRE_MINUTES: "480"
+  COOKIE_SECURE: "false"
+  ALLOW_SIGNUP: "true"
+  ADMIN_EMAIL: "admin@cloudpulse.local"
+  ADMIN_NAME: "CloudPulse Admin"
+  APP_BASE_URL: "http://localhost:30080"
+  # Email alerts are off in this demo (no Mailpit here). For Gmail set SMTP_HOST to
+  # smtp.gmail.com and put SMTP_USERNAME / SMTP_PASSWORD (App Password) in the Secret.
+  SMTP_HOST: ""
+  SMTP_PORT: "587"
+  SMTP_SECURITY: "starttls"
+  SMTP_FROM: "CloudPulse Alerts <alerts@cloudpulse.local>"
+  NOTIFY_COOLDOWN_MINUTES: "15"
+---
+# Demo-only secret. In a real cluster use a secret manager; never commit real passwords.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cloudpulse-secret
+  namespace: cloudpulse
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "cloudpulse_demo_password"
+  DATABASE_URL: "postgresql://cloudpulse:cloudpulse_demo_password@postgres:5432/cloudpulse"
+  JWT_SECRET: "change-me-k8s-demo-secret-0123456789abcdef"
+  ADMIN_PASSWORD: "ChangeMe123"
+  # Optional: fill in to enable Google sign-in / Gmail alerts. Leave empty to keep them off.
+  GOOGLE_CLIENT_ID: ""
+  GOOGLE_CLIENT_SECRET: ""
+  SMTP_USERNAME: ""
+  SMTP_PASSWORD: ""

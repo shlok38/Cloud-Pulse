@@ -1,0 +1,118 @@
+-- CloudPulse schema. Safe to run repeatedly (the backend runs it at startup).
+
+CREATE TABLE IF NOT EXISTS metrics (
+    id            BIGSERIAL PRIMARY KEY,
+    event_id      UUID NOT NULL UNIQUE,            -- makes Kafka re-deliveries harmless
+    host          TEXT NOT NULL,
+    metric        TEXT NOT NULL,
+    value         DOUBLE PRECISION NOT NULL,
+    unit          TEXT NOT NULL,
+    source        TEXT NOT NULL CHECK (source IN ('prometheus', 'simulated')),
+    collected_at  TIMESTAMPTZ NOT NULL,
+    ingested_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_metric_time ON metrics (metric, collected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_metrics_host_metric_time ON metrics (host, metric, collected_at DESC);
+
+CREATE TABLE IF NOT EXISTS thresholds (
+    metric      TEXT PRIMARY KEY,
+    unit        TEXT NOT NULL,
+    warning     DOUBLE PRECISION NOT NULL CHECK (warning >= 0),
+    critical    DOUBLE PRECISION NOT NULL CHECK (critical >= 0),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (warning < critical)
+);
+
+-- Default demo thresholds. ON CONFLICT keeps any values you edited.
+INSERT INTO thresholds (metric, unit, warning, critical) VALUES
+    ('cpu_percent',           'percent',          70,        90),
+    ('memory_percent',        'percent',          80,        95),
+    ('disk_percent',          'percent',          80,        95),
+    ('network_bytes_per_sec', 'bytes_per_second', 50000000,  100000000)
+ON CONFLICT (metric) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id            BIGSERIAL PRIMARY KEY,
+    host          TEXT NOT NULL,
+    metric        TEXT NOT NULL,
+    severity      TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'resolved')),
+    threshold     DOUBLE PRECISION NOT NULL,       -- threshold that was crossed
+    trigger_value DOUBLE PRECISION NOT NULL,       -- value that opened the alert
+    last_value    DOUBLE PRECISION NOT NULL,       -- most recent value while active
+    unit          TEXT NOT NULL,
+    message       TEXT NOT NULL,
+    triggered_at  TIMESTAMPTZ NOT NULL,
+    last_seen_at  TIMESTAMPTZ NOT NULL,
+    resolved_at   TIMESTAMPTZ
+);
+
+-- Database-level guarantee: at most one ACTIVE alert per host + metric.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_one_active
+    ON alerts (host, metric) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_alerts_triggered ON alerts (triggered_at DESC);
+
+-- ---------- Accounts ----------
+CREATE TABLE IF NOT EXISTS users (
+    id             BIGSERIAL PRIMARY KEY,
+    email          TEXT NOT NULL,
+    full_name      TEXT NOT NULL,
+    password_hash  TEXT NOT NULL,                  -- bcrypt hash, never the password
+    role           TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_login_at  TIMESTAMPTZ
+);
+
+-- Emails are unique regardless of upper/lower case.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users (lower(email));
+
+-- Who did what (logins, signups, user and threshold changes). Shown in the admin panel.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id           BIGSERIAL PRIMARY KEY,
+    actor_email  TEXT,
+    action       TEXT NOT NULL,
+    detail       TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created_at DESC);
+
+-- ---------- Google sign-in and email alerts (added later; safe on existing databases) ----------
+-- Accounts created with "Sign in with Google" have no password.
+ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;          -- Google's stable user id
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_alerts BOOLEAN NOT NULL DEFAULT FALSE;  -- opt-in
+ALTER TABLE users ADD COLUMN IF NOT EXISTS alert_min_severity TEXT NOT NULL DEFAULT 'warning';
+DO $$ BEGIN
+    ALTER TABLE users ADD CONSTRAINT users_alert_min_severity_check
+        CHECK (alert_min_severity IN ('warning', 'critical'));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL;
+
+-- Outbox: emails waiting to be sent. Rows are written in the same transaction as the alert,
+-- then a background worker sends them with retries.
+CREATE TABLE IF NOT EXISTS notifications (
+    id               BIGSERIAL PRIMARY KEY,
+    user_id          BIGINT REFERENCES users(id) ON DELETE CASCADE,
+    email            TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('alert', 'test')),
+    alert_id         BIGINT REFERENCES alerts(id) ON DELETE SET NULL,
+    host             TEXT,
+    metric           TEXT,
+    severity         TEXT,
+    subject          TEXT NOT NULL,
+    body             TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+    attempts         INT NOT NULL DEFAULT 0,
+    last_error       TEXT,
+    next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at          TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notifications (next_attempt_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, created_at DESC);

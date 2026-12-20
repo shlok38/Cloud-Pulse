@@ -1,0 +1,152 @@
+"""Data shapes shared by the Kafka consumer and the REST API."""
+
+import math
+import re
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# metric name -> unit. Must match collector/collector.py METRIC_UNITS.
+METRIC_UNITS: dict[str, str] = {
+    "cpu_percent": "percent",
+    "memory_percent": "percent",
+    "disk_percent": "percent",
+    "network_bytes_per_sec": "bytes_per_second",
+}
+
+MetricName = Literal["cpu_percent", "memory_percent", "disk_percent", "network_bytes_per_sec"]
+
+
+class MetricEvent(BaseModel):
+    """One message on the Kafka topic."""
+
+    event_id: UUID
+    host: str = Field(min_length=1, max_length=255)
+    metric: MetricName
+    value: float
+    unit: str
+    source: Literal["prometheus", "simulated"]
+    collected_at: datetime
+
+    @field_validator("value")
+    @classmethod
+    def value_is_finite_and_non_negative(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("value must be a finite number >= 0")
+        return v
+
+    @field_validator("collected_at")
+    @classmethod
+    def to_utc(cls, v: datetime) -> datetime:
+        # Naive timestamps are assumed to be UTC; everything is stored in UTC.
+        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def unit_matches_metric(self):
+        expected = METRIC_UNITS[self.metric]
+        if self.unit != expected:
+            raise ValueError(f"unit for {self.metric} must be '{expected}'")
+        if expected == "percent" and self.value > 100:
+            raise ValueError("percent values must be between 0 and 100")
+        return self
+
+
+class ThresholdUpdate(BaseModel):
+    """Body of PUT /api/thresholds/{metric}. Units are the metric's unit (percent or bytes/s)."""
+
+    warning: float = Field(ge=0)
+    critical: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_values(self):
+        if not (math.isfinite(self.warning) and math.isfinite(self.critical)):
+            raise ValueError("thresholds must be finite numbers")
+        if self.warning >= self.critical:
+            raise ValueError("warning must be lower than critical")
+        return self
+
+
+# ---------- Accounts ----------
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _normalize_email(v: str) -> str:
+    v = v.strip().lower()
+    if len(v) > 254 or not EMAIL_RE.match(v):
+        raise ValueError("enter a valid email address")
+    return v
+
+
+def check_password_strength(password: str) -> str:
+    if len(password) < 8:
+        raise ValueError("password must be at least 8 characters")
+    if len(password.encode("utf-8")) > 72:  # bcrypt only uses the first 72 bytes
+        raise ValueError("password must be at most 72 bytes")
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise ValueError("password must contain at least one letter and one number")
+    return password
+
+
+class SignupRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=100)
+    email: str
+    password: str
+
+    @field_validator("full_name")
+    @classmethod
+    def clean_name(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if not v:
+            raise ValueError("full name is required")
+        return v
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, v: str) -> str:
+        return _normalize_email(v)
+
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, v: str) -> str:
+        return check_password_strength(v)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+    @field_validator("email")
+    @classmethod
+    def lower_email(cls, v: str) -> str:
+        return v.strip().lower()
+
+
+class UserUpdate(BaseModel):
+    """Body of PATCH /api/admin/users/{id}. Send only the fields to change."""
+
+    role: Literal["user", "admin"] | None = None
+    is_active: bool | None = None
+
+    @model_validator(mode="after")
+    def something_to_change(self):
+        if self.role is None and self.is_active is None:
+            raise ValueError("provide role and/or is_active")
+        return self
+
+
+class SettingsUpdate(BaseModel):
+    """Body of PUT /api/me/settings."""
+
+    email_alerts: bool
+    alert_min_severity: Literal["warning", "critical"] = "warning"
+
+
+def validate_threshold_for_metric(metric: str, update: ThresholdUpdate) -> None:
+    """Extra checks that depend on the metric's unit. Raises ValueError."""
+    if metric not in METRIC_UNITS:
+        raise ValueError(f"unknown metric '{metric}'")
+    if METRIC_UNITS[metric] == "percent" and update.critical > 100:
+        raise ValueError("percent thresholds must be between 0 and 100")
