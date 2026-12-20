@@ -145,6 +145,83 @@ class SettingsUpdate(BaseModel):
     alert_min_severity: Literal["warning", "critical"] = "warning"
 
 
+class ProfileUpdate(BaseModel):
+    """Body of PUT /api/me/profile."""
+
+    full_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("full_name")
+    @classmethod
+    def clean_name(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if not v:
+            raise ValueError("full name is required")
+        return v
+
+
+class PasswordChange(BaseModel):
+    """Body of PUT /api/me/password. current_password is required if the account has one."""
+
+    current_password: str | None = Field(default=None, max_length=200)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def strong(cls, v: str) -> str:
+        return check_password_strength(v)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def strong(cls, v: str) -> str:
+        return check_password_strength(v)
+
+
+class AlertRuleIn(BaseModel):
+    """A personal alert rule: email me if <metric> on <host> is above/below <threshold>
+    for <duration_minutes>."""
+
+    name: str = Field(min_length=1, max_length=60)
+    metric: MetricName
+    host: str | None = Field(default=None, max_length=64, description="Server name; empty = any server")
+    operator: Literal["above", "below"]
+    threshold: float
+    duration_minutes: int = Field(ge=0, le=60)
+    enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if not v:
+            raise ValueError("name is required")
+        return v
+
+    @field_validator("host")
+    @classmethod
+    def clean_host(cls, v: str | None) -> str | None:
+        v = (v or "").strip()
+        return v or None
+
+    @model_validator(mode="after")
+    def check_threshold(self):
+        if not math.isfinite(self.threshold):
+            raise ValueError("threshold must be a number")
+        if METRIC_UNITS[self.metric] == "percent" and not 0 <= self.threshold <= 100:
+            raise ValueError("percent thresholds must be between 0 and 100")
+        if self.threshold < 0:
+            raise ValueError("threshold cannot be negative")
+        return self
+
+
 def validate_threshold_for_metric(metric: str, update: ThresholdUpdate) -> None:
     """Extra checks that depend on the metric's unit. Raises ValueError."""
     if metric not in METRIC_UNITS:

@@ -6,8 +6,115 @@ import { useLoader, usePolling } from "../../hooks.js";
 
 const STATUS_PILL = { sent: "pill-ok", pending: "pill-neutral", sending: "pill-neutral", failed: "pill-bad" };
 
+function ProfileCard({ user, setUser, methods }) {
+  const [name, setName] = useState(user?.full_name || "");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null);
+  const dirty = name.trim() && name.trim() !== user?.full_name;
+
+  async function save(e) {
+    e.preventDefault();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const updated = await api.updateProfile(name);
+      setUser(updated);
+      setName(updated.full_name);
+      setMessage({ ok: true, text: "Name saved." });
+    } catch (err) {
+      setMessage({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card">
+      <h2>Profile</h2>
+      <form className="inline-form" onSubmit={save}>
+        <label className="field">
+          <span>Full name</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} required />
+        </label>
+        <button type="submit" className="btn btn-primary" disabled={busy || !dirty}>{busy ? "Saving…" : "Save"}</button>
+      </form>
+      {message && <div className={`alert ${message.ok ? "alert-ok" : "alert-error"}`}>{message.text}</div>}
+      <div className="kv-row"><span className="muted">Email</span><span>{user?.email}</span></div>
+      <div className="kv-row"><span className="muted">Role</span><span className={`role-chip role-${user?.role}`}>{user?.role}</span></div>
+      <div className="kv-row"><span className="muted">Sign-in methods</span><span>{methods.join(" · ") || "—"}</span></div>
+    </section>
+  );
+}
+
+function PasswordCard({ user, setUser }) {
+  const hasPassword = user?.has_password;
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null);
+
+  async function save(e) {
+    e.preventDefault();
+    setMessage(null);
+    if (next !== confirm) {
+      setMessage({ ok: false, text: "The two new passwords don't match." });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.changePassword(hasPassword ? current : null, next);
+      setUser(res.user);
+      setCurrent("");
+      setNext("");
+      setConfirm("");
+      setMessage({ ok: true, text: "Password saved. Your other sessions have been signed out." });
+    } catch (err) {
+      setMessage({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card">
+      <h2>{hasPassword ? "Change password" : "Set a password"}</h2>
+      <p className="muted small">
+        {hasPassword
+          ? "At least 8 characters, with a letter and a number. Saving signs you out on other devices."
+          : "You sign in with Google. Set a password to also sign in with your email address."}
+      </p>
+      <form className="form password-form" onSubmit={save}>
+        {hasPassword && (
+          <label className="field">
+            <span>Current password</span>
+            <input type="password" autoComplete="current-password" value={current}
+                   onChange={(e) => setCurrent(e.target.value)} required />
+          </label>
+        )}
+        <label className="field">
+          <span>New password</span>
+          <input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)}
+                 required />
+        </label>
+        <label className="field">
+          <span>Repeat new password</span>
+          <input type="password" autoComplete="new-password" value={confirm}
+                 onChange={(e) => setConfirm(e.target.value)} required />
+        </label>
+        <div className="row-actions start">
+          <button type="submit" className="btn btn-primary" disabled={busy || !next}>
+            {busy ? "Saving…" : hasPassword ? "Change password" : "Set password"}
+          </button>
+        </div>
+      </form>
+      {message && <div className={`alert ${message.ok ? "alert-ok" : "alert-error"}`}>{message.text}</div>}
+    </section>
+  );
+}
+
 export default function Settings() {
-  const { user, refresh } = useAuth();
+  const { user, refresh, setUser } = useAuth();
   const [settings, loadSettings] = useLoader(() => api.settings(), []);
   const [history, loadHistory] = useLoader(() => api.myNotifications(20), []);
   const [form, setForm] = useState({ email_alerts: false, alert_min_severity: "warning" });
@@ -61,13 +168,8 @@ export default function Settings() {
 
   return (
     <div className="page-stack">
-      <section className="card">
-        <h2>Account</h2>
-        <div className="kv-row"><span className="muted">Name</span><span>{user?.full_name}</span></div>
-        <div className="kv-row"><span className="muted">Email</span><span>{user?.email}</span></div>
-        <div className="kv-row"><span className="muted">Role</span><span className={`role-chip role-${user?.role}`}>{user?.role}</span></div>
-        <div className="kv-row"><span className="muted">Sign-in methods</span><span>{methods.join(" · ") || "—"}</span></div>
-      </section>
+      <ProfileCard user={user} setUser={setUser} methods={methods} />
+      <PasswordCard user={user} setUser={setUser} />
 
       <section className="card">
         <h2>Email alerts</h2>

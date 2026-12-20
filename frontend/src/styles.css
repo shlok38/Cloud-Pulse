@@ -537,3 +537,15 @@ tr.clickable:hover td { background: var(--surface-2); }
 tr.selected-row td { background: color-mix(in srgb, var(--brand) 12%, transparent); }
 .url-cell { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .site-summary { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+/* ---------- alert rules, profile, password reset ---------- */
+.rule-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px 16px;
+  align-items: end; margin-top: 12px; }
+.rule-form .rule-enabled { align-self: center; }
+.rule-form .rule-actions { grid-column: 1 / -1; }
+.row-muted td { opacity: 0.6; }
+.nowrap { white-space: nowrap; }
+.inline-form { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin: 8px 0 16px; }
+.inline-form .field { flex: 1 1 260px; margin: 0; }
+.password-form { max-width: 420px; }
+.label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }

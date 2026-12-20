@@ -119,6 +119,9 @@ class MetricConsumer(threading.Thread):
                         result = self.db.store_event(event)
                         if result["inserted"]:
                             self.stats["messages_stored"] += 1
+                            # Users' own alert rules (only for new events, not Kafka re-deliveries)
+                            for hit in self.db.evaluate_rules(event):
+                                log.info("RULE fired: #%s %s on %s", hit["rule_id"], hit["name"], event.host)
                         if result["alert"]:
                             log.info("ALERT opened: %s %s=%s", result["alert"], event.metric, event.value)
                     self.stats["last_error"] = None  # healthy again

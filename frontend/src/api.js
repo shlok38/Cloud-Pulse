@@ -47,6 +47,9 @@ export const api = {
     request("/api/auth/signup", json("POST", { full_name, email, password })),
   logout: () => request("/api/auth/logout", { method: "POST" }),
   providers: () => request("/api/auth/providers"),
+  forgotPassword: (email) => request("/api/auth/forgot-password", json("POST", { email })),
+  resetPassword: (token, new_password) =>
+    request("/api/auth/reset-password", json("POST", { token, new_password })),
 
   // my account
   settings: () => request("/api/me/settings"),
@@ -54,6 +57,15 @@ export const api = {
     request("/api/me/settings", json("PUT", { email_alerts, alert_min_severity })),
   myNotifications: (limit = 20) => request(`/api/me/notifications?limit=${limit}`),
   sendTestEmail: () => request("/api/me/notifications/test", { method: "POST" }),
+  updateProfile: (full_name) => request("/api/me/profile", json("PUT", { full_name })),
+  changePassword: (current_password, new_password) =>
+    request("/api/me/password", json("PUT", { current_password, new_password })),
+
+  // my alert rules
+  rules: () => request("/api/rules"),
+  addRule: (rule) => request("/api/rules", json("POST", rule)),
+  updateRule: (id, rule) => request(`/api/rules/${id}`, json("PUT", rule)),
+  deleteRule: (id) => request(`/api/rules/${id}`, { method: "DELETE" }),
 
   // monitoring
   health: () => request("/api/health"),

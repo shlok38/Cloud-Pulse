@@ -8,6 +8,7 @@ Access rules:
   admin only        PUT /api/thresholds/{metric}, everything under /api/admin/*
 """
 
+import hashlib
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -28,17 +29,23 @@ from .auth import (
     DUMMY_HASH,
     LoginRateLimiter,
     create_token,
-    decode_token,
+    decode_token_claims,
     hash_password,
+    issued_before_password_change,
     verify_password,
 )
 from .config import load_settings
 from .db import Database
 from .models import (
     METRIC_UNITS,
+    AlertRuleIn,
+    ForgotPasswordRequest,
     HostCreate,
     LoginRequest,
     MetricName,
+    PasswordChange,
+    ProfileUpdate,
+    ResetPasswordRequest,
     SettingsUpdate,
     SignupRequest,
     ThresholdUpdate,
@@ -48,7 +55,7 @@ from .models import (
     internal_url_reason,
     validate_threshold_for_metric,
 )
-from .notifications import build_test_email
+from .notifications import build_password_reset_email, build_test_email
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("cloudpulse.api")
@@ -135,13 +142,16 @@ def get_current_user(request: Request, db: Database = Depends(get_db)) -> dict:
         token = header[7:].strip()
     if not token:
         token = request.cookies.get(COOKIE_NAME)
-    user_id = decode_token(token, settings.jwt_secret) if token else None
-    if user_id is None:
+    claims = decode_token_claims(token, settings.jwt_secret) if token else None
+    if claims is None:
         raise HTTPException(status_code=401, detail="Please sign in.",
                             headers={"WWW-Authenticate": "Bearer"})
+    user_id, issued_at = claims
     user = db.get_user_by_id(user_id)
     if user is None or not user["is_active"]:
         raise HTTPException(status_code=401, detail="Your account is disabled or no longer exists.")
+    if issued_before_password_change(issued_at, user.get("password_changed_at")):
+        raise HTTPException(status_code=401, detail="Your password was changed. Please sign in again.")
     return user
 
 
@@ -370,6 +380,115 @@ def send_test_email(db: Database = Depends(get_db), user: dict = Depends(get_cur
     if not db.queue_test_email(user, subject, body):
         raise HTTPException(status_code=429, detail="You can send one test email per minute.")
     return {"queued": True, "to": user["email"]}
+
+
+# ---------- profile and password ----------
+
+RESET_MINUTES = 30
+
+
+@app.put("/api/me/profile")
+def update_profile(body: ProfileUpdate, db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    updated = db.update_profile(user["id"], body.full_name)
+    db.add_audit(user["email"], "profile_updated", f"name: {user['full_name']} -> {body.full_name}")
+    return public_user(updated)
+
+
+@app.put("/api/me/password")
+def change_password(body: PasswordChange, response: Response, db: Database = Depends(get_db),
+                    user: dict = Depends(get_current_user)):
+    """Change (or, for a Google-only account, set) the password. Signs out other sessions;
+    this browser gets a fresh session."""
+    current_hash = db.get_password_hash(user["id"])
+    if current_hash:
+        if not body.current_password or not verify_password(body.current_password, current_hash):
+            raise HTTPException(status_code=400, detail="Your current password is incorrect.")
+        if verify_password(body.new_password, current_hash):
+            raise HTTPException(status_code=400, detail="The new password must be different from the current one.")
+    updated = db.set_password(user["id"], hash_password(body.new_password))
+    db.add_audit(user["email"], "password_changed", "changed in Settings" if current_hash else "password set")
+    return start_session(response, updated)
+
+
+def _reset_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@app.post("/api/auth/forgot-password", status_code=202)
+def forgot_password(body: ForgotPasswordRequest, db: Database = Depends(get_db)):
+    """Email a reset link. The answer is the same whether or not the account exists, so this
+    can't be used to find out who has an account."""
+    if not settings.email_enabled:
+        raise HTTPException(status_code=503, detail="Password reset needs email, which isn't configured on "
+                                                    "this server. Ask an administrator to reset your password.")
+    answer = {"message": "If an account exists for this email, we've sent a link to reset the password. "
+                         f"It works for {RESET_MINUTES} minutes."}
+    user = db.get_user_by_email(body.email.strip())
+    if user is None or not user["is_active"]:
+        return answer
+    token = secrets.token_urlsafe(32)
+    link = f"{settings.app_base_url}/reset-password?token={token}"
+    subject, text = build_password_reset_email(full_name=user["full_name"], link=link, minutes=RESET_MINUTES)
+    if db.create_password_reset(user, _reset_token_hash(token), RESET_MINUTES, subject, text):
+        db.add_audit(user["email"], "password_reset_requested", "")
+    return answer
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetPasswordRequest, response: Response, db: Database = Depends(get_db)):
+    """Set a new password with the token from the email, then sign in."""
+    user = db.use_password_reset(_reset_token_hash(body.token), hash_password(body.new_password))
+    if user is None:
+        raise HTTPException(status_code=400, detail="This reset link is invalid, already used or expired. "
+                                                    "Ask for a new one.")
+    login_limiter.reset(user["email"])
+    db.add_audit(user["email"], "password_reset", "password reset with an email link")
+    return start_session(response, user)
+
+
+# ---------- personal alert rules ----------
+
+RULES_PER_USER = 20
+
+
+def _check_rule_host(db: Database, body: AlertRuleIn) -> None:
+    if body.host is not None and db.get_host(body.host) is None:
+        raise HTTPException(status_code=422, detail=f"Unknown server '{body.host}'. Pick one from the list.")
+
+
+@app.get("/api/rules")
+def list_rules(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    return {"rules": db.list_rules(user["id"]), "limit": RULES_PER_USER,
+            "cooldown_minutes": settings.notify_cooldown_minutes}
+
+
+@app.post("/api/rules", status_code=201)
+def add_rule(body: AlertRuleIn, db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    _check_rule_host(db, body)
+    if db.count_rules(user["id"]) >= RULES_PER_USER:
+        raise HTTPException(status_code=409, detail=f"You can have at most {RULES_PER_USER} rules.")
+    rule = db.add_rule(user["id"], body.model_dump())
+    db.add_audit(user["email"], "rule_added", f"#{rule['id']} {body.name}")
+    return rule
+
+
+@app.put("/api/rules/{rule_id}")
+def update_rule(body: AlertRuleIn, rule_id: int = Path(..., ge=1), db: Database = Depends(get_db),
+                user: dict = Depends(get_current_user)):
+    _check_rule_host(db, body)
+    rule = db.update_rule(rule_id, user["id"], body.model_dump())
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Rule not found.")
+    return rule
+
+
+@app.delete("/api/rules/{rule_id}")
+def delete_rule(rule_id: int = Path(..., ge=1), db: Database = Depends(get_db),
+                user: dict = Depends(get_current_user)):
+    if not db.delete_rule(rule_id, user["id"]):
+        raise HTTPException(status_code=404, detail="Rule not found.")
+    db.add_audit(user["email"], "rule_removed", f"#{rule_id}")
+    return {"deleted": rule_id}
 
 
 def visible_hosts(registered: list[str], latest: list[dict], now: datetime) -> list[str]:

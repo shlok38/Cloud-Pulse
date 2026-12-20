@@ -31,7 +31,7 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | Flapping protection | An alert opens, escalates or closes only after 3 readings in a row agree (`ALERT_CONFIRM_COUNT`) |
 | Email alerts | Opt-in per user: alert emails over SMTP (real Gmail via App Password, or the bundled Mailpit test inbox), outbox table with retries, 15-min cooldown, test-email button |
 | Admin panel | Manage users (role, enable/disable, delete), edit thresholds, audit log, system status |
-| Tests + CI | 171 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
+| Tests + CI | 194 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
 | Optional demos | Grafana + cAdvisor (Compose profile `extras`), Kubernetes manifests, AWS outline |
 
 **Intentionally out of scope:** password reset by email, email verification for password
@@ -196,6 +196,7 @@ project-final/
 │       ├── test_alert_events.py # outbox publisher + notifier consumer
 │       ├── test_hosts.py        # add/remove servers, targets file, per-host status
 │       ├── test_websites.py     # website validation, states, APIs, down email
+│       ├── test_account.py      # alert rules, profile, password change and reset
 │       ├── test_notifications.py
 │       ├── test_google.py
 │       ├── test_models.py
@@ -224,10 +225,16 @@ project-final/
 │       │   ├── AuthLayout.jsx
 │       │   ├── Login.jsx
 │       │   ├── Signup.jsx
+│       │   ├── ForgotPassword.jsx   # asks for a reset link
+│       │   ├── ResetPassword.jsx    # sets a new password from the emailed link
 │       │   ├── NotFound.jsx
 │       │   ├── app/Overview.jsx
 │       │   ├── app/AlertsPage.jsx
+│       │   ├── app/Websites.jsx     # website checks (each user's own)
+│       │   ├── app/Rules.jsx        # personal alert rules
+│       │   ├── app/Settings.jsx     # profile, password, email alerts
 │       │   ├── admin/Users.jsx
+│       │   ├── admin/Hosts.jsx      # monitored servers
 │       │   ├── admin/Thresholds.jsx
 │       │   ├── admin/Audit.jsx
 │       │   └── admin/System.jsx
@@ -310,7 +317,7 @@ change an existing account; to reset, run `docker compose down -v` (this deletes
 
 | Role | Can do |
 |---|---|
-| `user` | View the dashboard, metric history and alerts |
+| `user` | View the dashboard, metric history and alerts; manage their own websites and alert rules; edit their name and password |
 | `admin` | Everything a user can, plus: change thresholds, manage users (make admin, disable, delete), read the audit log, view system status |
 
 How it works and why:
@@ -319,6 +326,13 @@ How it works and why:
 - **Role and active flag are checked on every request**, so disabling a user or removing admin rights takes effect immediately.
 - **Brute-force protection:** 5 failed sign-ins for one email within 5 minutes blocks that email for the rest of the window (HTTP 429). The counter lives in memory and resets when the backend restarts.
 - **No lock-outs:** an admin can't demote, disable or delete themselves, and the last active admin can't be removed.
+- **Profile and password (Settings):** users change their name and password. Changing the
+  password needs the current one (Google-only accounts can set one without), and ends every
+  other session: tokens issued before `users.password_changed_at` are refused.
+- **Forgot password:** "Forgot password?" on the sign-in page emails a reset link. The link holds
+  a random 256-bit token; only its SHA-256 hash is stored (`password_resets`). It works once,
+  expires after 30 minutes, and at most 3 links per account per hour are sent. The page gives
+  the same answer whether or not the email has an account. Needs email to be configured.
 - **Audit log:** sign-ins, failed sign-ins, sign-ups, user changes and threshold changes are recorded in the `audit_log` table and shown in Admin → Audit log.
 - `/api/health` stays public so Docker health checks keep working; every data endpoint needs a sign-in.
 
@@ -443,6 +457,23 @@ Checks run from inside Docker, so `http://localhost` would mean the collector co
 Admins may add internal URLs such as `http://frontend/` (the CloudPulse site; the smoke test
 uses this).
 
+### My alert rules (personal alerts)
+
+Every user can create their own rules on **My alert rules**, separate from the admin's global
+thresholds, e.g. *"email me if Memory usage on docker-host is above 60 % for 2 minutes"*.
+
+- A rule has a metric, a server (or **any server**), **above/below**, a threshold (percent, or
+  KB/s for network) and a duration of 0–60 minutes. Up to 20 rules per user.
+- The backend's Kafka consumer checks every new metric event against the matching enabled
+  rules. A rule fires when the value has been past the threshold for every reading of the last
+  *duration* minutes (one normal reading restarts the count).
+- When a rule starts firing, its owner gets one email ("[CloudPulse] Your rule …"), through the
+  same notifications outbox. It emails again only after the value went back to normal and the
+  rule fires again, and at most once per `NOTIFY_COOLDOWN_MINUTES` per rule and server.
+- Rule emails are sent even if general alert emails are off: creating a rule is the opt-in.
+- The page shows each rule's state (Normal / Firing on which server since when) and its last email.
+- State is stored per rule and server in `alert_rule_state`. Editing a rule resets its state.
+
 ### Optional extras (Grafana + cAdvisor)
 
 ```bash
@@ -491,6 +522,12 @@ test user it created at the end.
 | `GET` / `PUT /api/me/settings` | signed in | Email-alert preferences: `{"email_alerts": true, "alert_min_severity": "warning"}` |
 | `GET /api/me/notifications` | signed in | Your recent emails and their delivery status |
 | `POST /api/me/notifications/test` | signed in | Queue a test email to yourself (max one per minute) |
+| `PUT /api/me/profile` | signed in | Body `{"full_name":"..."}` |
+| `PUT /api/me/password` | signed in | Body `{"current_password":"...","new_password":"..."}`; signs out other sessions |
+| `POST /api/auth/forgot-password` | public | Body `{"email":"..."}` → 202, same answer for unknown emails; 503 if email isn't configured |
+| `POST /api/auth/reset-password` | public | Body `{"token":"...","new_password":"..."}` → signs in; 400 invalid/used/expired |
+| `GET /api/rules` | signed in | Your alert rules with firing state |
+| `POST /api/rules`, `PUT /api/rules/{id}`, `DELETE /api/rules/{id}` | owner | Body `{"name","metric","host" (null = any),"operator":"above"\|"below","threshold","duration_minutes","enabled"}` |
 | `GET /api/auth/me` | signed in | The current user |
 | `GET /api/status?host=web-1` | signed in | Overall health (`healthy`/`warning`/`critical`/`unknown`) and latest value, level and staleness per metric. `host` is optional; `host_summary` gives the health of every server |
 | `GET /api/hosts` | signed in | Registered servers with Prometheus scrape health and whether data is arriving |
@@ -581,7 +618,7 @@ can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /d
 
 ### Unit tests and lint (no Docker needed)
 ```bash
-cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 158 tests
+cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 181 tests
 cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 13 tests
 cd frontend  && npm ci && npm run build
 ```
@@ -607,10 +644,11 @@ cd frontend  && npm ci && npm run build
 
 ## 7. Limitations (state these honestly)
 
-- The built-in host is Docker's Linux VM on Docker Desktop. Extra servers need Node Exporter (no Windows support) and must be reachable from the laptop; thresholds are global, not per server.
+- The built-in host is Docker's Linux VM on Docker Desktop. Extra servers need Node Exporter (no Windows support) and must be reachable from the laptop. The admin's thresholds are global; per-user rules only send emails, they don't create shared alerts.
 - The network metric covers only the Node Exporter container's network namespace in the Compose demo.
 - Single Kafka broker and single PostgreSQL instance, so there is no high availability.
-- Accounts are basic: no password reset, email verification or two-factor login. The demo
+- Accounts are basic: no email verification or two-factor login. Password-reset emails sit in
+  the `notifications` table (their link expires after 30 minutes and works once). The demo
   `JWT_SECRET` and admin password in `.env.example` must be changed before exposing the site.
   The sign-in rate limit is per email and in memory only. The site runs on plain HTTP locally, so
   set `COOKIE_SECURE=true` once it is behind HTTPS.

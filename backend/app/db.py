@@ -8,9 +8,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from .alerting import classify, confirmed_level, plan_alert_action
+from .alerting import classify, confirmed_level, plan_alert_action, rule_condition_met
 from .models import MetricEvent, WebsiteCheckEvent
-from .notifications import build_alert_email
+from .notifications import build_alert_email, build_rule_email
 
 log = logging.getLogger("cloudpulse.db")
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -318,7 +318,8 @@ class Database:
 
     USER_COLUMNS = ("id, email, full_name, role, is_active, created_at, last_login_at, avatar_url, "
                     "email_alerts, alert_min_severity, "
-                    "(password_hash IS NOT NULL) AS has_password, (google_sub IS NOT NULL) AS google_linked")
+                    "(password_hash IS NOT NULL) AS has_password, (google_sub IS NOT NULL) AS google_linked, "
+                    "password_changed_at")
 
     def create_user(self, email: str, full_name: str, password_hash: str, role: str = "user") -> dict | None:
         """Returns the new user, or None if the email is already registered."""
@@ -421,6 +422,238 @@ class Database:
                 """,
                 (email_alerts, alert_min_severity, user_id),
             ).fetchone()
+
+    # ---------- profile, password change and password reset ----------
+
+    def update_profile(self, user_id: int, full_name: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"UPDATE users SET full_name = %s WHERE id = %s RETURNING {self.USER_COLUMNS}",
+                (full_name, user_id),
+            ).fetchone()
+
+    def get_password_hash(self, user_id: int) -> str | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = %s", (user_id,)).fetchone()
+            return row["password_hash"] if row else None
+
+    def set_password(self, user_id: int, password_hash: str) -> dict | None:
+        """Store a new password, end older sessions and cancel unused reset links."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            user = conn.execute(
+                f"""
+                UPDATE users SET password_hash = %s, password_changed_at = now() WHERE id = %s
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (password_hash, user_id),
+            ).fetchone()
+            conn.execute("UPDATE password_resets SET used_at = now() WHERE user_id = %s AND used_at IS NULL",
+                         (user_id,))
+            return user
+
+    def create_password_reset(self, user: dict, token_hash: str, minutes: int, subject: str, body: str,
+                              max_per_hour: int = 3) -> bool:
+        """Store a reset token and queue its email. False if the user asked too often."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            recent = conn.execute(
+                "SELECT count(*) AS n FROM password_resets "
+                "WHERE user_id = %s AND created_at > now() - interval '1 hour'",
+                (user["id"],),
+            ).fetchone()["n"]
+            if recent >= max_per_hour:
+                return False
+            conn.execute(
+                "INSERT INTO password_resets (user_id, token_hash, expires_at) "
+                "VALUES (%s, %s, now() + make_interval(mins => %s))",
+                (user["id"], token_hash, minutes),
+            )
+            conn.execute(
+                "INSERT INTO notifications (user_id, email, kind, subject, body) "
+                "VALUES (%s, %s, 'password_reset', %s, %s)",
+                (user["id"], user["email"], subject, body),
+            )
+            return True
+
+    def use_password_reset(self, token_hash: str, password_hash: str) -> dict | None:
+        """Set a new password with a valid reset token. Returns the user, or None if the token
+        is unknown, used or expired. The token is marked used in the same transaction."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute(
+                """
+                UPDATE password_resets SET used_at = now()
+                WHERE token_hash = %s AND used_at IS NULL AND expires_at > now()
+                RETURNING user_id
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            user = conn.execute(
+                f"""
+                UPDATE users SET password_hash = %s, password_changed_at = now()
+                WHERE id = %s AND is_active
+                RETURNING {self.USER_COLUMNS}
+                """,
+                (password_hash, row["user_id"]),
+            ).fetchone()
+            if user is None:
+                return None
+            conn.execute("UPDATE password_resets SET used_at = now() WHERE user_id = %s AND used_at IS NULL",
+                         (row["user_id"],))
+            return user
+
+    # ---------- personal alert rules ----------
+
+    RULE_COLUMNS = ("r.id, r.user_id, r.name, r.metric, r.host, r.operator, r.threshold, "
+                    "r.duration_minutes, r.enabled, r.created_at, r.updated_at")
+
+    def list_rules(self, user_id: int) -> list[dict]:
+        """The user's rules, each with the servers it is currently firing on."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"""
+                SELECT {self.RULE_COLUMNS},
+                       COALESCE(json_agg(json_build_object('host', s.host, 'since', s.since,
+                                                           'value', s.last_value))
+                                FILTER (WHERE s.firing), '[]') AS firing,
+                       max(s.last_notified_at) AS last_notified_at
+                FROM alert_rules r
+                LEFT JOIN alert_rule_state s ON s.rule_id = r.id
+                WHERE r.user_id = %s
+                GROUP BY r.id
+                ORDER BY r.created_at, r.id
+                """,
+                (user_id,),
+            ).fetchall()
+
+    def count_rules(self, user_id: int) -> int:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute("SELECT count(*) AS n FROM alert_rules WHERE user_id = %s",
+                                (user_id,)).fetchone()["n"]
+
+    def get_rule(self, rule_id: int, user_id: int) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                f"SELECT {self.RULE_COLUMNS} FROM alert_rules r WHERE r.id = %s AND r.user_id = %s",
+                (rule_id, user_id),
+            ).fetchone()
+
+    def add_rule(self, user_id: int, rule: dict) -> dict:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                INSERT INTO alert_rules (user_id, name, metric, host, operator, threshold, duration_minutes, enabled)
+                VALUES (%(user_id)s, %(name)s, %(metric)s, %(host)s, %(operator)s, %(threshold)s,
+                        %(duration_minutes)s, %(enabled)s)
+                RETURNING id, user_id, name, metric, host, operator, threshold, duration_minutes, enabled,
+                          created_at, updated_at
+                """,
+                {**rule, "user_id": user_id},
+            ).fetchone()
+
+    def update_rule(self, rule_id: int, user_id: int, rule: dict) -> dict | None:
+        """Replace a rule's settings. Its firing state is cleared, so it is re-checked from scratch."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute(
+                """
+                UPDATE alert_rules SET name = %(name)s, metric = %(metric)s, host = %(host)s,
+                       operator = %(operator)s, threshold = %(threshold)s,
+                       duration_minutes = %(duration_minutes)s, enabled = %(enabled)s, updated_at = now()
+                WHERE id = %(id)s AND user_id = %(user_id)s
+                RETURNING id, user_id, name, metric, host, operator, threshold, duration_minutes, enabled,
+                          created_at, updated_at
+                """,
+                {**rule, "id": rule_id, "user_id": user_id},
+            ).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM alert_rule_state WHERE rule_id = %s", (rule_id,))
+            return row
+
+    def delete_rule(self, rule_id: int, user_id: int) -> bool:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            row = conn.execute("DELETE FROM alert_rules WHERE id = %s AND user_id = %s RETURNING id",
+                               (rule_id, user_id)).fetchone()
+            return row is not None
+
+    def evaluate_rules(self, event: MetricEvent) -> list[dict]:
+        """Check every enabled rule that matches this event's metric and server.
+
+        Called by the Kafka consumer after a new metric event is stored. A rule that starts
+        firing queues one email to its owner (unless one was sent within the cooldown); it
+        can only email again after the value went back to normal. Returns the rules that
+        started firing.
+        """
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            rules = conn.execute(
+                f"""
+                SELECT {self.RULE_COLUMNS}, u.email, u.full_name
+                FROM alert_rules r JOIN users u ON u.id = r.user_id
+                WHERE r.enabled AND u.is_active AND r.metric = %s AND (r.host IS NULL OR r.host = %s)
+                """,
+                (event.metric, event.host),
+            ).fetchall()
+            if not rules:
+                return []
+            window = max(r["duration_minutes"] for r in rules) + 1
+            readings = [
+                (row["collected_at"], row["value"]) for row in conn.execute(
+                    """
+                    SELECT collected_at, value FROM metrics
+                    WHERE host = %s AND metric = %s AND collected_at <= %s
+                      AND collected_at > %s - make_interval(mins => %s)
+                    ORDER BY collected_at
+                    """,
+                    (event.host, event.metric, event.collected_at, event.collected_at, window),
+                ).fetchall()
+            ]
+            fired = []
+            for rule in rules:
+                met = rule_condition_met(readings, rule["operator"], rule["threshold"],
+                                         rule["duration_minutes"], event.collected_at)
+                state = conn.execute(
+                    "SELECT firing, last_notified_at FROM alert_rule_state "
+                    "WHERE rule_id = %s AND host = %s FOR UPDATE",
+                    (rule["id"], event.host),
+                ).fetchone()
+                firing = bool(state and state["firing"])
+                if met and not firing:
+                    last = state["last_notified_at"] if state else None
+                    notify = last is None or (event.collected_at - last).total_seconds() >= \
+                        self.notify_cooldown_minutes * 60
+                    conn.execute(
+                        """
+                        INSERT INTO alert_rule_state (rule_id, host, firing, since, last_value, last_notified_at)
+                        VALUES (%(rule)s, %(host)s, TRUE, %(now)s, %(value)s, CASE WHEN %(notify)s THEN %(now)s END)
+                        ON CONFLICT (rule_id, host) DO UPDATE SET
+                            firing = TRUE, since = %(now)s, last_value = %(value)s, resolved_at = NULL,
+                            last_notified_at = CASE WHEN %(notify)s THEN %(now)s
+                                                    ELSE alert_rule_state.last_notified_at END
+                        """,
+                        {"rule": rule["id"], "host": event.host, "now": event.collected_at,
+                         "value": event.value, "notify": notify},
+                    )
+                    if notify:
+                        subject, body = build_rule_email(
+                            full_name=rule["full_name"], rule_name=rule["name"], host=event.host,
+                            metric=event.metric, operator=rule["operator"], threshold=rule["threshold"],
+                            duration_minutes=rule["duration_minutes"], value=event.value, unit=event.unit,
+                            since=event.collected_at, base_url=self.app_base_url)
+                        conn.execute(
+                            "INSERT INTO notifications (user_id, email, kind, host, metric, subject, body) "
+                            "VALUES (%s, %s, 'rule', %s, %s, %s, %s)",
+                            (rule["user_id"], rule["email"], event.host, event.metric, subject, body),
+                        )
+                    fired.append({"rule_id": rule["id"], "name": rule["name"], "notified": notify})
+                elif met:
+                    conn.execute("UPDATE alert_rule_state SET last_value = %s WHERE rule_id = %s AND host = %s",
+                                 (event.value, rule["id"], event.host))
+                elif firing:
+                    conn.execute(
+                        "UPDATE alert_rule_state SET firing = FALSE, resolved_at = %s, last_value = %s "
+                        "WHERE rule_id = %s AND host = %s",
+                        (event.collected_at, event.value, rule["id"], event.host),
+                    )
+            return fired
 
     def queue_test_email(self, user: dict, subject: str, body: str, min_interval_seconds: int = 60) -> bool:
         """Queue a test email. False if the user already asked for one within the interval."""

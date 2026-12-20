@@ -41,6 +41,24 @@ def create_token(user_id: int, secret: str, expire_minutes: int) -> str:
     return jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
 
 
+def decode_token_claims(token: str, secret: str) -> tuple[int, int] | None:
+    """Return (user id, issued-at as Unix seconds), or None if the token is invalid or expired."""
+    try:
+        payload = jwt.decode(token, secret, algorithms=[JWT_ALGORITHM],
+                             options={"require": ["exp", "sub", "iat"]})
+        return int(payload["sub"]), int(payload["iat"])
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+        return None
+
+
+def issued_before_password_change(issued_at: int, password_changed_at: datetime | None) -> bool:
+    """True if a session was created before the user's last password change (so it must end).
+
+    JWT times are whole seconds, so a token issued in the same second as the change is kept.
+    """
+    return password_changed_at is not None and issued_at < int(password_changed_at.timestamp())
+
+
 def decode_token(token: str, secret: str) -> int | None:
     """Return the user id, or None if the token is invalid, tampered with or expired."""
     try:

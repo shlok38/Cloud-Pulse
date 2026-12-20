@@ -190,3 +190,60 @@ CREATE TABLE IF NOT EXISTS website_checks (
     checked_at  TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_website_checks_site_time ON website_checks (website, checked_at DESC);
+
+-- ---------- Profile, password reset and personal alert rules ----------
+-- Changing or resetting a password sets this; sessions issued before it stop working.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
+
+-- New kinds of queued email: password-reset links and personal alert-rule emails.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notifications_kind_check'
+                   AND pg_get_constraintdef(oid) LIKE '%password_reset%') THEN
+        ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_kind_check;
+        ALTER TABLE notifications ADD CONSTRAINT notifications_kind_check
+            CHECK (kind IN ('alert', 'test', 'password_reset', 'rule'));
+    END IF;
+END $$;
+
+-- "Forgot password" links. Only a SHA-256 hash of the token is stored; the token itself is
+-- only in the email. Single use, expires after 30 minutes.
+CREATE TABLE IF NOT EXISTS password_resets (
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash  TEXT NOT NULL UNIQUE,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_at     TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets (user_id, created_at DESC);
+
+-- Personal alert rules, e.g. "email me if memory_percent is above 60 for 2 minutes".
+-- host NULL means "any server". Checked by the backend for every metric event from Kafka.
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id                BIGSERIAL PRIMARY KEY,
+    user_id           BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name              TEXT NOT NULL,
+    metric            TEXT NOT NULL,
+    host              TEXT,
+    operator          TEXT NOT NULL CHECK (operator IN ('above', 'below')),
+    threshold         DOUBLE PRECISION NOT NULL,
+    duration_minutes  INT NOT NULL CHECK (duration_minutes BETWEEN 0 AND 60),
+    enabled           BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_alert_rules_metric ON alert_rules (metric) WHERE enabled;
+CREATE INDEX IF NOT EXISTS idx_alert_rules_user ON alert_rules (user_id);
+
+-- Whether a rule is currently firing, per server (a rule for "any server" can fire on several).
+CREATE TABLE IF NOT EXISTS alert_rule_state (
+    rule_id           BIGINT NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
+    host              TEXT NOT NULL,
+    firing            BOOLEAN NOT NULL DEFAULT FALSE,
+    since             TIMESTAMPTZ,            -- when it started firing
+    last_value        DOUBLE PRECISION,
+    last_notified_at  TIMESTAMPTZ,
+    resolved_at       TIMESTAMPTZ,
+    PRIMARY KEY (rule_id, host)
+);

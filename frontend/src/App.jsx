@@ -9,7 +9,10 @@ import Thresholds from "./pages/admin/Thresholds.jsx";
 import Users from "./pages/admin/Users.jsx";
 import AlertsPage from "./pages/app/AlertsPage.jsx";
 import Overview from "./pages/app/Overview.jsx";
+import Rules from "./pages/app/Rules.jsx";
 import Settings from "./pages/app/Settings.jsx";
+import ForgotPassword from "./pages/ForgotPassword.jsx";
+import ResetPassword from "./pages/ResetPassword.jsx";
 import Landing from "./pages/Landing.jsx";
 import Login from "./pages/Login.jsx";
 import NotFound from "./pages/NotFound.jsx";
@@ -22,12 +25,15 @@ export default function App() {
       <Route path="/" element={<Landing />} />
       <Route path="/login" element={<GuestOnly><Login /></GuestOnly>} />
       <Route path="/signup" element={<GuestOnly><Signup /></GuestOnly>} />
+      <Route path="/forgot-password" element={<GuestOnly><ForgotPassword /></GuestOnly>} />
+      <Route path="/reset-password" element={<ResetPassword />} />
 
       {/* Signed-in users */}
       <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
         <Route path="/app" element={<Overview />} />
         <Route path="/app/alerts" element={<AlertsPage />} />
         <Route path="/app/websites" element={<Websites />} />
+        <Route path="/app/rules" element={<Rules />} />
         <Route path="/app/settings" element={<Settings />} />
 
         {/* Administrators only */}

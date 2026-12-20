@@ -65,7 +65,7 @@ export default function Login() {
                  placeholder="you@example.com" autoFocus />
         </label>
         <label className="field">
-          <span>Password</span>
+          <span className="label-row">Password <Link to="/forgot-password" className="small">Forgot password?</Link></span>
           <div className="input-with-action">
             <input type={showPassword ? "text" : "password"} autoComplete="current-password" value={password}
                    onChange={(e) => setPassword(e.target.value)} placeholder="Your password" />

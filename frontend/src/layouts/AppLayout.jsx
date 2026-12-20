@@ -10,6 +10,7 @@ const TITLES = {
   "/app": "Overview",
   "/app/alerts": "Alerts",
   "/app/websites": "Websites",
+  "/app/rules": "My alert rules",
   "/app/settings": "Settings",
   "/admin/users": "Users",
   "/admin/hosts": "Servers",
@@ -60,6 +61,7 @@ export default function AppLayout() {
             {activeCount > 0 && <span className="nav-count" title="Active alerts">{activeCount}</span>}
           </NavLink>
           <NavLink to="/app/websites"><span aria-hidden="true">◎</span> Websites</NavLink>
+          <NavLink to="/app/rules"><span aria-hidden="true">⚑</span> My alert rules</NavLink>
 
           {isAdmin && (
             <>

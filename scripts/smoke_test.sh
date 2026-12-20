@@ -54,6 +54,12 @@ VIEWER_ID=$(echo "$SIGNUP" | sed -n 's/.*"user":{"id":\([0-9]*\).*/\1/p')
   || fail "user could not view status"
 [ "$(code_of -H "Authorization: Bearer $VTOKEN" "$API/api/admin/users")" = "403" ] \
   && pass "user is blocked from the admin API (403)" || fail "user reached the admin API"
+RULE=$(curl -s -H "Authorization: Bearer $VTOKEN" -H 'Content-Type: application/json' -X POST "$API/api/rules" \
+  -d '{"name":"smoke rule","metric":"cpu_percent","host":null,"operator":"above","threshold":99,"duration_minutes":5}')
+RULE_ID=$(echo "$RULE" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+[ -n "$RULE_ID" ] && pass "user created a personal alert rule" || fail "could not create a rule: $RULE"
+[ "$(code_of -H "Authorization: Bearer $VTOKEN" -X DELETE "$API/api/rules/$RULE_ID")" = "200" ] \
+  && pass "user deleted the rule" || fail "could not delete the rule"
 
 echo "3) Data flow"
 has_history() { curl -fsS "${AUTH[@]}" "$API/api/metrics/history?metric=cpu_percent&minutes=10" | grep -q '"count":[1-9]'; }

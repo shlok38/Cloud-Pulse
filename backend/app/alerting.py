@@ -21,6 +21,7 @@ Flapping protection ("confirm count", ALERT_CONFIRM_COUNT, default 3):
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 
 LEVEL_ORDER = {"ok": 0, "unknown": 1, "warning": 2, "critical": 3}
 
@@ -73,3 +74,28 @@ def overall_health(levels: list[str]) -> str:
         return "unknown"
     worst = max(levels, key=lambda lvl: LEVEL_ORDER.get(lvl, 1))
     return "healthy" if worst == "ok" else worst
+
+
+def rule_condition_met(readings: list[tuple], operator: str, threshold: float,
+                       duration_minutes: int, now) -> bool:
+    """Has the condition held continuously for duration_minutes up to `now`?
+
+    readings: (collected_at, value) pairs, oldest first, ending with the newest reading.
+    The condition is "value above threshold" or "value below threshold" (strictly).
+    We find where the current unbroken run of matching readings started; the rule fires
+    when that run is at least duration_minutes long. Duration 0 = fire on the first match.
+    """
+    if not readings:
+        return False
+
+    def matches(value: float) -> bool:
+        return value > threshold if operator == "above" else value < threshold
+
+    run_start = None
+    for collected_at, value in reversed(readings):
+        if not matches(value):
+            break
+        run_start = collected_at
+    if run_start is None:
+        return False
+    return now - run_start >= timedelta(minutes=duration_minutes)

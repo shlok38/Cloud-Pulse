@@ -104,6 +104,47 @@ def build_test_email(full_name: str, base_url: str) -> tuple[str, str]:
     return subject, body
 
 
+def build_rule_email(*, full_name: str, rule_name: str, host: str, metric: str, operator: str,
+                     threshold: float, duration_minutes: int, value: float, unit: str, since,
+                     base_url: str) -> tuple[str, str]:
+    """Email for one of the user's own alert rules."""
+    label = METRIC_LABELS.get(metric, metric)
+    held = f"for {duration_minutes} minute{'s' if duration_minutes != 1 else ''}" if duration_minutes else "now"
+    subject = _one_line(f"[CloudPulse] Your rule \"{rule_name}\": {label} on {host} is {operator} "
+                        f"{format_value(threshold, unit)}")
+    body = "\n".join([
+        f"Hi {full_name},",
+        "",
+        f"Your alert rule \"{rule_name}\" fired.",
+        "",
+        f"Server:    {host}",
+        f"Metric:    {label}",
+        f"Condition: {operator} {format_value(threshold, unit)} {held}",
+        f"Current:   {format_value(value, unit)}",
+        f"Since:     {since:%Y-%m-%d %H:%M:%S} UTC",
+        "",
+        "You'll get another email only after the value goes back to normal and the rule fires again.",
+        "",
+        f"Manage your rules: {base_url}/app/rules",
+    ])
+    return subject, body
+
+
+def build_password_reset_email(*, full_name: str, link: str, minutes: int) -> tuple[str, str]:
+    subject = "[CloudPulse] Reset your password"
+    body = "\n".join([
+        f"Hi {full_name},",
+        "",
+        "Someone (hopefully you) asked to reset the password of your CloudPulse account.",
+        f"Open this link within {minutes} minutes to choose a new password:",
+        "",
+        link,
+        "",
+        "The link works once. If you didn't ask for this, ignore this email: your password stays the same.",
+    ])
+    return subject, body
+
+
 def render_html(subject: str, body: str) -> str:
     """Simple, escaped HTML version of the plain-text body (links made clickable)."""
     lines = []
