@@ -35,9 +35,10 @@ export default function Hosts() {
   }
 
   async function remove(h) {
-    if (!window.confirm(`Stop monitoring ${h.name} (${h.address})? Its history is kept; active alerts are resolved.`)) return;
+    const what = h.kind === "agent" ? `${h.name} (agent server of ${h.owner_email})` : `${h.name} (${h.address})`;
+    if (!window.confirm(`Stop monitoring ${what}? Its history is kept; active alerts are resolved.`)) return;
     try {
-      await api.removeHost(h.name);
+      await (h.kind === "agent" ? api.removeServer(h.name) : api.removeHost(h.name));
       setMessage({ ok: true, text: `Removed ${h.name}.` });
       await loadHosts();
     } catch (err) {
@@ -89,10 +90,14 @@ export default function Hosts() {
               {rows.map((h) => (
                 <tr key={h.name}>
                   <td><strong>{h.name}</strong>{h.builtin && <span className="muted small"> (built-in)</span>}</td>
-                  <td><code>{h.address}</code></td>
                   <td>
-                    <ScrapePill scrape={h.scrape} />
-                    {h.scrape?.last_error && <div className="error small">{h.scrape.last_error}</div>}
+                    {h.kind === "agent"
+                      ? <><span className="pill pill-neutral">agent</span><div className="muted small">owner: {h.owner_email}</div></>
+                      : <code>{h.address}</code>}
+                  </td>
+                  <td>
+                    {h.kind === "agent" ? <span className="muted small">pushes (no scrape)</span> : <ScrapePill scrape={h.scrape} />}
+                    {h.kind !== "agent" && h.scrape?.last_error && <div className="error small">{h.scrape.last_error}</div>}
                   </td>
                   <td>
                     {h.receiving ? <span className="pill pill-ok">Yes</span> : <span className="pill pill-warn">No</span>}

@@ -28,7 +28,7 @@ class MetricEvent(BaseModel):
     metric: MetricName
     value: float
     unit: str
-    source: Literal["prometheus", "simulated"]
+    source: Literal["prometheus", "simulated", "agent"]
     collected_at: datetime
 
     @field_validator("value")
@@ -349,3 +349,30 @@ class WebsiteCheckEvent(BaseModel):
     @classmethod
     def to_utc(cls, v: datetime) -> datetime:
         return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+
+
+# ---------- user servers (CloudPulse agent) ----------
+
+class AgentServerCreate(BaseModel):
+    """Body of POST /api/servers: a name for the user's own server."""
+
+    name: str = Field(..., description="Short name, e.g. my-laptop (lowercase letters, digits, hyphens)")
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not HOST_NAME_RE.match(value):
+            raise ValueError("name must be 1-32 characters: lowercase letters, digits and hyphens, "
+                             "not starting or ending with a hyphen (e.g. my-laptop)")
+        return value
+
+
+class AgentReport(BaseModel):
+    """Body of POST /api/ingest, sent by cloudpulse_agent.py every few seconds."""
+
+    cpu_percent: float = Field(ge=0, le=100)
+    memory_percent: float = Field(ge=0, le=100)
+    disk_percent: float = Field(ge=0, le=100)
+    network_bytes_per_sec: float | None = Field(default=None, ge=0, le=1e12)
+    agent: str | None = Field(default=None, max_length=200, description="e.g. 'Windows 11 / my-pc / agent 1.0'")

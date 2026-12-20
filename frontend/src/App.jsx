@@ -9,6 +9,7 @@ import Thresholds from "./pages/admin/Thresholds.jsx";
 import Users from "./pages/admin/Users.jsx";
 import AlertsPage from "./pages/app/AlertsPage.jsx";
 import Overview from "./pages/app/Overview.jsx";
+import MyServers from "./pages/app/MyServers.jsx";
 import Rules from "./pages/app/Rules.jsx";
 import Settings from "./pages/app/Settings.jsx";
 import ForgotPassword from "./pages/ForgotPassword.jsx";
@@ -34,6 +35,7 @@ export default function App() {
         <Route path="/app/alerts" element={<AlertsPage />} />
         <Route path="/app/websites" element={<Websites />} />
         <Route path="/app/rules" element={<Rules />} />
+        <Route path="/app/servers" element={<MyServers />} />
         <Route path="/app/settings" element={<Settings />} />
 
         {/* Administrators only */}

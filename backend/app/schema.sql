@@ -247,3 +247,30 @@ CREATE TABLE IF NOT EXISTS alert_rule_state (
     resolved_at       TIMESTAMPTZ,
     PRIMARY KEY (rule_id, host)
 );
+
+-- ---------- User servers (CloudPulse agent) ----------
+-- Besides Node Exporter targets that Prometheus scrapes (kind 'exporter', added by admins),
+-- any user can add their own server (kind 'agent'): a small script on that machine pushes
+-- metrics to POST /api/ingest with a secret token. Only a SHA-256 hash of the token is stored.
+-- Agent servers belong to their owner: only the owner (and admins) see them.
+ALTER TABLE hosts ALTER COLUMN address DROP NOT NULL;
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'exporter';
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS owner_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS agent_token_hash TEXT;
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS agent_info TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosts_agent_token ON hosts (agent_token_hash) WHERE agent_token_hash IS NOT NULL;
+DO $$
+BEGIN
+    ALTER TABLE hosts ADD CONSTRAINT hosts_kind_check CHECK (kind IN ('exporter', 'agent'));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+-- Metrics sent by an agent are stored with source 'agent'.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'metrics_source_check'
+                   AND pg_get_constraintdef(oid) LIKE '%agent%') THEN
+        ALTER TABLE metrics DROP CONSTRAINT IF EXISTS metrics_source_check;
+        ALTER TABLE metrics ADD CONSTRAINT metrics_source_check
+            CHECK (source IN ('prometheus', 'simulated', 'agent'));
+    END IF;
+END $$;

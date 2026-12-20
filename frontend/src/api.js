@@ -92,5 +92,8 @@ export const api = {
   addHost: (name, address) => request("/api/admin/hosts", json("POST", { name, address })),
   addWebsite: (name, url) => request("/api/websites", json("POST", { name, url })),
   removeWebsite: (name) => request(`/api/websites/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addServer: (name) => request("/api/servers", json("POST", { name })),
+  newServerToken: (name) => request(`/api/servers/${encodeURIComponent(name)}/token`, { method: "POST" }),
+  removeServer: (name) => request(`/api/servers/${encodeURIComponent(name)}`, { method: "DELETE" }),
   removeHost: (name) => request(`/api/admin/hosts/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

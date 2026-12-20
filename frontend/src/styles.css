@@ -549,3 +549,12 @@ tr.selected-row td { background: color-mix(in srgb, var(--brand) 12%, transparen
 .inline-form .field { flex: 1 1 260px; margin: 0; }
 .password-form { max-width: 420px; }
 .label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+
+/* ---------- my servers (agent setup) ---------- */
+.code-row { display: flex; gap: 8px; align-items: center; margin: 4px 0 12px; }
+.code-row .code-block { flex: 1; margin: 0; word-break: break-all; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 12px 0; }
+.tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 8px 12px; cursor: pointer;
+  color: var(--text-secondary); font: inherit; }
+.tab.active { color: var(--text-primary); border-bottom-color: var(--brand); font-weight: 600; }
+.setup-panel { border-color: var(--brand); }

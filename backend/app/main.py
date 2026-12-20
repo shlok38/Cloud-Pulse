@@ -9,8 +9,12 @@ Access rules:
 """
 
 import hashlib
+import json
 import logging
 import secrets
+import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -38,6 +42,8 @@ from .config import load_settings
 from .db import Database
 from .models import (
     METRIC_UNITS,
+    AgentReport,
+    AgentServerCreate,
     AlertRuleIn,
     ForgotPasswordRequest,
     HostCreate,
@@ -451,8 +457,8 @@ def reset_password(body: ResetPasswordRequest, response: Response, db: Database 
 RULES_PER_USER = 20
 
 
-def _check_rule_host(db: Database, body: AlertRuleIn) -> None:
-    if body.host is not None and db.get_host(body.host) is None:
+def _check_rule_host(db: Database, body: AlertRuleIn, user: dict) -> None:
+    if body.host is not None and (db.get_host(body.host) is None or body.host in hidden_hosts_for(db, user)):
         raise HTTPException(status_code=422, detail=f"Unknown server '{body.host}'. Pick one from the list.")
 
 
@@ -464,7 +470,7 @@ def list_rules(db: Database = Depends(get_db), user: dict = Depends(get_current_
 
 @app.post("/api/rules", status_code=201)
 def add_rule(body: AlertRuleIn, db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
-    _check_rule_host(db, body)
+    _check_rule_host(db, body, user)
     if db.count_rules(user["id"]) >= RULES_PER_USER:
         raise HTTPException(status_code=409, detail=f"You can have at most {RULES_PER_USER} rules.")
     rule = db.add_rule(user["id"], body.model_dump())
@@ -475,7 +481,7 @@ def add_rule(body: AlertRuleIn, db: Database = Depends(get_db), user: dict = Dep
 @app.put("/api/rules/{rule_id}")
 def update_rule(body: AlertRuleIn, rule_id: int = Path(..., ge=1), db: Database = Depends(get_db),
                 user: dict = Depends(get_current_user)):
-    _check_rule_host(db, body)
+    _check_rule_host(db, body, user)
     rule = db.update_rule(rule_id, user["id"], body.model_dump())
     if rule is None:
         raise HTTPException(status_code=404, detail="Rule not found.")
@@ -501,14 +507,21 @@ def visible_hosts(registered: list[str], latest: list[dict], now: datetime) -> l
     return list(registered) + sorted(fresh - set(registered))
 
 
+def hidden_hosts_for(db: Database, user: dict) -> set[str]:
+    """Servers this user must not see: other users' own servers (admins see everything)."""
+    return set() if user["role"] == "admin" else set(db.hidden_hosts(user["id"]))
+
+
 @app.get("/api/status")
 def status(host: str | None = Query(None, max_length=64, description="Only this host"),
-           db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
+           db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
     """Health of the MONITORED infrastructure: latest value + level for each metric."""
     now = datetime.now(timezone.utc)
-    latest = db.latest_metrics()
+    hidden = hidden_hosts_for(db, user)
+    latest = [row for row in db.latest_metrics() if row["host"] not in hidden]
     thresholds = {t["metric"]: t for t in db.get_thresholds()}
-    all_hosts = visible_hosts([h["name"] for h in db.list_hosts()], latest, now)
+    registered = [h["name"] for h in db.list_hosts(None if user["role"] == "admin" else user["id"])]
+    all_hosts = [h for h in visible_hosts(registered, latest, now) if h not in hidden]
     if host is not None and host not in all_hosts:
         raise HTTPException(status_code=404, detail=f"Unknown host '{host}'.")
     hosts = [host] if host else all_hosts
@@ -551,8 +564,9 @@ def status(host: str | None = Query(None, max_length=64, description="Only this 
 
 
 @app.get("/api/metrics/latest")
-def metrics_latest(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
-    return {"metrics": db.latest_metrics()}
+def metrics_latest(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    hidden = hidden_hosts_for(db, user)
+    return {"metrics": [row for row in db.latest_metrics() if row["host"] not in hidden]}
 
 
 @app.get("/api/metrics/history")
@@ -562,9 +576,12 @@ def metrics_history(
     limit: int = Query(500, ge=1, le=5000),
     host: str | None = Query(None, max_length=64, description="Only this host"),
     db: Database = Depends(get_db),
-    _user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user),
 ):
-    points = db.history(metric, minutes, limit, host)
+    hidden = hidden_hosts_for(db, user)
+    if host is not None and host in hidden:
+        raise HTTPException(status_code=404, detail=f"Unknown host '{host}'.")
+    points = db.history(metric, minutes, limit, host, exclude=sorted(hidden))
     return {"metric": metric, "unit": METRIC_UNITS[metric], "minutes": minutes, "host": host,
             "count": len(points), "points": points}
 
@@ -595,15 +612,17 @@ def sync_targets(db: Database) -> bool:
 
 
 @app.get("/api/hosts")
-def list_hosts(db: Database = Depends(get_db), _user: dict = Depends(get_current_user)):
-    """Registered servers with their Prometheus scrape health and the time of their last metric."""
+def list_hosts(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Servers this user can see, with Prometheus scrape health (exporter servers) and the time
+    of their last metric. Regular users get shared servers plus their own agent servers."""
     health = hosts_mod.fetch_scrape_health(settings.prometheus_url)
     now = datetime.now(timezone.utc)
     rows = []
-    for h in db.list_hosts():
+    for h in db.list_hosts(None if user["role"] == "admin" else user["id"]):
         last = h["last_metric_at"]
-        rows.append({**h, "scrape": health.get(h["name"], {"health": "unknown", "last_error": None,
-                                                           "last_scrape": None}),
+        rows.append({**h, "mine": h.get("owner_id") == user["id"],
+                     "scrape": health.get(h["name"], {"health": "unknown", "last_error": None,
+                                                      "last_scrape": None}),
                      "receiving": bool(last) and (now - last).total_seconds() <= settings.stale_after_seconds})
     return {"hosts": rows, "prometheus_reachable": bool(health), "targets_file_enabled": bool(settings.targets_file)}
 
@@ -722,6 +741,131 @@ def remove_host(name: str = Path(..., max_length=64), db: Database = Depends(get
     sync_targets(db)
     db.add_audit(admin["email"], "host_removed", f"{name} ({host['address']})")
     return {"deleted": name}
+
+
+# ---------- user servers (CloudPulse agent) ----------
+
+SERVERS_PER_USER = 5
+INGEST_MIN_INTERVAL = 4.0  # seconds between reports from one server
+_last_ingest: dict[str, float] = {}
+_ingest_lock = threading.Lock()
+_ingest_producer = None
+
+
+def _agent_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _new_agent_token() -> str:
+    return "cpa_" + secrets.token_urlsafe(32)
+
+
+def _own_agent_server(db: Database, name: str, user: dict) -> dict:
+    host = db.get_host(name)
+    if (host is None or host.get("kind") != "agent"
+            or (user["role"] != "admin" and host.get("owner_id") != user["id"])):
+        raise HTTPException(status_code=404, detail="Server not found.")
+    return host
+
+
+@app.post("/api/servers", status_code=201)
+def add_agent_server(body: AgentServerCreate, db: Database = Depends(get_db),
+                     user: dict = Depends(get_current_user)):
+    """Any user adds their own server. The answer contains the agent token: it is shown only once."""
+    if user["role"] != "admin" and db.count_agent_hosts(user["id"]) >= SERVERS_PER_USER:
+        raise HTTPException(status_code=409, detail=f"You can add at most {SERVERS_PER_USER} servers. "
+                                                    "Remove one to add another.")
+    if db.get_website(body.name) is not None:
+        raise HTTPException(status_code=409, detail="That name is already used by a website check.")
+    token = _new_agent_token()
+    host = db.add_agent_host(body.name, user["id"], user["email"], _agent_token_hash(token))
+    if host is None:
+        raise HTTPException(status_code=409, detail="That server name is already taken. Choose another.")
+    db.add_audit(user["email"], "server_added", f"{body.name} (agent)")
+    return {**host, "token": token}
+
+
+@app.post("/api/servers/{name}/token")
+def new_agent_token(name: str = Path(..., max_length=64), db: Database = Depends(get_db),
+                    user: dict = Depends(get_current_user)):
+    """Replace the server's token (the old one stops working at once)."""
+    _own_agent_server(db, name, user)
+    token = _new_agent_token()
+    db.set_agent_token(name, _agent_token_hash(token))
+    db.add_audit(user["email"], "server_token_reset", name)
+    return {"name": name, "token": token}
+
+
+@app.delete("/api/servers/{name}")
+def remove_agent_server(name: str = Path(..., max_length=64), db: Database = Depends(get_db),
+                        user: dict = Depends(get_current_user)):
+    _own_agent_server(db, name, user)
+    db.delete_host(name)
+    db.add_audit(user["email"], "server_removed", f"{name} (agent)")
+    return {"deleted": name}
+
+
+def _get_ingest_producer():
+    global _ingest_producer
+    if _ingest_producer is None:
+        from confluent_kafka import Producer  # imported here so the API tests need no Kafka client
+        _ingest_producer = Producer({"bootstrap.servers": settings.kafka_bootstrap_servers, "acks": "all",
+                                     "enable.idempotence": True, "message.timeout.ms": 8000})
+    return _ingest_producer
+
+
+def publish_metric_events(events: list[dict]) -> None:
+    """Send events to the metrics topic and wait for Kafka to confirm. Raises on failure."""
+    producer = _get_ingest_producer()
+    failures = []
+
+    def on_delivery(err, _msg):
+        if err is not None:
+            failures.append(str(err))
+
+    for event in events:
+        producer.produce(settings.kafka_topic, key=event["host"].encode(),
+                         value=json.dumps(event).encode(), on_delivery=on_delivery)
+    remaining = producer.flush(10)
+    if remaining or failures:
+        raise RuntimeError(failures[0] if failures else "Kafka did not confirm in time")
+
+
+def agent_events(host: str, report: AgentReport, now: datetime) -> list[dict]:
+    """Turn one agent report into normalized metric events (same format as the collector's)."""
+    values = {"cpu_percent": report.cpu_percent, "memory_percent": report.memory_percent,
+              "disk_percent": report.disk_percent, "network_bytes_per_sec": report.network_bytes_per_sec}
+    return [{"event_id": str(uuid.uuid4()), "host": host, "metric": metric, "value": round(value, 3),
+             "unit": METRIC_UNITS[metric], "source": "agent", "collected_at": now.isoformat()}
+            for metric, value in values.items() if value is not None]
+
+
+@app.post("/api/ingest", status_code=202)
+def ingest(report: AgentReport, request: Request, db: Database = Depends(get_db)):
+    """Metrics pushed by cloudpulse_agent.py, authenticated with the server's token (Bearer).
+
+    The backend does not store them directly: it publishes them to the Kafka topic, and the
+    normal consumer stores them and checks thresholds and rules, like Prometheus data.
+    """
+    header = request.headers.get("authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    host = db.host_for_agent_token(_agent_token_hash(token)) if token.startswith("cpa_") else None
+    if host is None:
+        raise HTTPException(status_code=401, detail="Unknown or revoked agent token.")
+    now_mono = time.monotonic()
+    with _ingest_lock:
+        if now_mono - _last_ingest.get(host["name"], -INGEST_MIN_INTERVAL) < INGEST_MIN_INTERVAL:
+            raise HTTPException(status_code=429, detail="Too many reports: send at most one every 5 seconds.")
+        _last_ingest[host["name"]] = now_mono
+    events = agent_events(host["name"], report, datetime.now(timezone.utc))
+    try:
+        publish_metric_events(events)
+    except Exception as exc:  # noqa: BLE001 - Kafka down: the agent retries later
+        log.warning("Could not publish agent metrics for %s: %s", host["name"], exc)
+        raise HTTPException(status_code=503, detail="CloudPulse can't accept metrics right now. "
+                                                    "The agent will retry.") from exc
+    db.set_agent_info(host["name"], report.agent)
+    return {"accepted": len(events), "host": host["name"]}
 
 
 @app.get("/api/thresholds")

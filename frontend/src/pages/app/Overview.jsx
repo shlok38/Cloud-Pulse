@@ -112,7 +112,8 @@ export default function Overview() {
       {current && metrics.length > 0 && metrics.every((m) => m.value === null) && (
         <p className="alert alert-warning">
           No data from <strong>{current}</strong> yet. A newly added server needs about 20 seconds. If it stays
-          empty, check that its Node Exporter is reachable{user?.role === "admin" ? <> (see <Link to="/admin/hosts">Admin → Hosts</Link>)</> : ""}.
+          empty, check that its agent is running (see <Link to="/app/servers">My servers</Link>)
+          {user?.role === "admin" ? <> or that its Node Exporter is reachable (<Link to="/admin/hosts">Admin → Servers</Link>)</> : ""}.
         </p>
       )}
 

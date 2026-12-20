@@ -31,7 +31,7 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | Flapping protection | An alert opens, escalates or closes only after 3 readings in a row agree (`ALERT_CONFIRM_COUNT`) |
 | Email alerts | Opt-in per user: alert emails over SMTP (real Gmail via App Password, or the bundled Mailpit test inbox), outbox table with retries, 15-min cooldown, test-email button |
 | Admin panel | Manage users (role, enable/disable, delete), edit thresholds, audit log, system status |
-| Tests + CI | 194 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
+| Tests + CI | 209 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
 | Optional demos | Grafana + cAdvisor (Compose profile `extras`), Kubernetes manifests, AWS outline |
 
 **Intentionally out of scope:** password reset by email, email verification for password
@@ -197,6 +197,7 @@ project-final/
 │       ├── test_hosts.py        # add/remove servers, targets file, per-host status
 │       ├── test_websites.py     # website validation, states, APIs, down email
 │       ├── test_account.py      # alert rules, profile, password change and reset
+│       ├── test_servers.py      # user servers: agent script, ingest, privacy
 │       ├── test_notifications.py
 │       ├── test_google.py
 │       ├── test_models.py
@@ -209,6 +210,7 @@ project-final/
 │   ├── nginx.conf               # serves the app, proxies /api to backend:8000
 │   ├── Dockerfile
 │   ├── .dockerignore
+│   ├── public/agent/cloudpulse_agent.py  # the agent users run on their own machines (served at /agent/...)
 │   └── src/
 │       ├── main.jsx             # router + auth provider
 │       ├── App.jsx              # route table (public / signed-in / admin)
@@ -232,6 +234,7 @@ project-final/
 │       │   ├── app/AlertsPage.jsx
 │       │   ├── app/Websites.jsx     # website checks (each user's own)
 │       │   ├── app/Rules.jsx        # personal alert rules
+│       │   ├── app/MyServers.jsx    # user's own servers + agent setup
 │       │   ├── app/Settings.jsx     # profile, password, email alerts
 │       │   ├── admin/Users.jsx
 │       │   ├── admin/Hosts.jsx      # monitored servers
@@ -423,6 +426,30 @@ CPU and memory match `docker-host`. It proves the add-a-server flow, not a secon
 Windows machines need `windows_exporter`, whose metric names differ; CloudPulse reads Node
 Exporter (Linux/macOS) metrics only.
 
+### My servers (users monitor their own machines with the agent)
+
+Any user can monitor their **own** computer or server, on Windows, Linux or macOS:
+
+1. **My servers → Add server** (a name such as `my-laptop`). CloudPulse shows a secret token
+   (`cpa_…`, shown once; only its SHA-256 hash is stored) and copy-paste commands.
+2. On that machine: download `https://<site>/agent/cloudpulse_agent.py`, `pip install psutil`,
+   and run `python cloudpulse_agent.py --url https://<site> --token cpa_…`.
+3. Every 10 s the agent POSTs CPU, memory, disk and network to `/api/ingest`. The backend checks
+   the token and value ranges and **publishes the readings to the Kafka topic
+   `cloudpulse.metrics`**; the normal consumer stores them, checks thresholds and rules, and opens
+   alerts. Same pipeline as Prometheus data, with `source = agent`.
+
+Why push instead of Prometheus pulling? The user doesn't have to open a port to the internet,
+it works behind home routers and on Windows, and users can't make the server's Prometheus
+contact arbitrary addresses. (Admins can still add Node Exporter servers on Admin → Servers;
+those are shared with everyone.)
+
+Privacy: a user's servers, their metrics, history and alerts are visible only to that user
+and admins. Threshold-alert emails for such a server go only to its owner, and other users'
+"any server" rules ignore it. Limits: 5 servers per user (admins unlimited), at most one
+report per server every 5 seconds. "New token" replaces a lost or leaked token; removing the
+server revokes it.
+
 ### Website checks (Websites page)
 
 Any signed-in user can add a website on the **Websites** page (name + `http://` or `https://`
@@ -535,6 +562,10 @@ test user it created at the end.
 | `PUT /api/me/password` | signed in | Body `{"current_password":"...","new_password":"..."}`; signs out other sessions |
 | `POST /api/auth/forgot-password` | public | Body `{"email":"..."}` → 202, same answer for unknown emails; 503 if email isn't configured |
 | `POST /api/auth/reset-password` | public | Body `{"token":"...","new_password":"..."}` → signs in; 400 invalid/used/expired |
+| `POST /api/servers` | signed in | Body `{"name":"my-laptop"}` → 201 with the agent `token` (shown once); 409 name taken / limit |
+| `POST /api/servers/{name}/token` | owner or admin | New token; the old one stops working |
+| `DELETE /api/servers/{name}` | owner or admin | Remove an agent server |
+| `POST /api/ingest` | agent token (`Authorization: Bearer cpa_…`) | Body `{"cpu_percent","memory_percent","disk_percent","network_bytes_per_sec"?,"agent"?}` → 202, published to Kafka; 401 bad token, 429 too often, 503 Kafka down |
 | `GET /api/rules` | signed in | Your alert rules with firing state |
 | `POST /api/rules`, `PUT /api/rules/{id}`, `DELETE /api/rules/{id}` | owner | Body `{"name","metric","host" (null = any),"operator":"above"\|"below","threshold","duration_minutes","enabled"}` |
 | `GET /api/auth/me` | signed in | The current user |
@@ -627,7 +658,7 @@ can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /d
 
 ### Unit tests and lint (no Docker needed)
 ```bash
-cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 181 tests
+cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 196 tests
 cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 13 tests
 cd frontend  && npm ci && npm run build
 ```

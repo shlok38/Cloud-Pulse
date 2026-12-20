@@ -26,7 +26,8 @@ export default function MetricCard({ m, selected, onSelect }) {
         </span>
         {m.source && (
           <span className={m.source === "simulated" ? "source source-simulated" : "source"}>
-            Source: {m.source === "simulated" ? "SIMULATED demo data" : "Prometheus / Node Exporter"}
+            Source: {m.source === "simulated" ? "SIMULATED demo data"
+              : m.source === "agent" ? "CloudPulse agent" : "Prometheus / Node Exporter"}
           </span>
         )}
       </div>

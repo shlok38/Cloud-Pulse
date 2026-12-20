@@ -18,9 +18,11 @@ log = logging.getLogger("cloudpulse.hosts")
 
 
 def targets_document(hosts: list[dict]) -> list[dict]:
-    """Prometheus file_sd format. Built-in hosts are already in prometheus.yml, so skip them."""
+    """Prometheus file_sd format. Built-in hosts are already in prometheus.yml, and agent
+    servers push their metrics instead of being scraped, so both are skipped."""
     return [{"targets": [h["address"]], "labels": {"host": h["name"]}}
-            for h in sorted(hosts, key=lambda h: h["name"]) if not h.get("builtin")]
+            for h in sorted(hosts, key=lambda h: h["name"])
+            if not h.get("builtin") and h.get("kind", "exporter") == "exporter" and h.get("address")]
 
 
 def write_json_file(path: str, document) -> bool:

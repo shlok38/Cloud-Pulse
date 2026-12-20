@@ -60,6 +60,19 @@ RULE_ID=$(echo "$RULE" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 [ -n "$RULE_ID" ] && pass "user created a personal alert rule" || fail "could not create a rule: $RULE"
 [ "$(code_of -H "Authorization: Bearer $VTOKEN" -X DELETE "$API/api/rules/$RULE_ID")" = "200" ] \
   && pass "user deleted the rule" || fail "could not delete the rule"
+SRV=$(curl -s -H "Authorization: Bearer $VTOKEN" -H 'Content-Type: application/json' -X POST "$API/api/servers" \
+  -d '{"name":"smoke-agent"}')
+ATOKEN=$(echo "$SRV" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+[ -n "$ATOKEN" ] && pass "user added their own server (agent token issued)" || fail "could not add a server: $SRV"
+[ "$(code_of -H "Authorization: Bearer $ATOKEN" -H 'Content-Type: application/json' -X POST "$API/api/ingest" \
+    -d '{"cpu_percent":12.5,"memory_percent":40,"disk_percent":55,"agent":"smoke test"}')" = "202" ] \
+  && pass "agent report accepted and published to Kafka" || fail "agent report was not accepted"
+agent_seen() { curl -fsS -H "Authorization: Bearer $VTOKEN" "$API/api/status?host=smoke-agent" | grep -q '"source":"agent"'; }
+wait_for "agent metrics went through Kafka into PostgreSQL" agent_seen
+[ "$(code_of "${AUTH[@]}" "$API/api/status?host=smoke-agent")" = "200" ] \
+  && pass "admin can see the user's server" || fail "admin cannot see the user's server"
+[ "$(code_of -H "Authorization: Bearer $VTOKEN" -X DELETE "$API/api/servers/smoke-agent")" = "200" ] \
+  && pass "user removed their server" || fail "could not remove the server"
 
 echo "3) Data flow"
 has_history() { curl -fsS "${AUTH[@]}" "$API/api/metrics/history?metric=cpu_percent&minutes=10" | grep -q '"count":[1-9]'; }
