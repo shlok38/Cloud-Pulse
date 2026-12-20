@@ -27,7 +27,10 @@ function Copyable({ text }) {
 
 // Setup instructions with the token filled in. Shown right after adding a server or making a new token.
 function SetupPanel({ name, token, onClose }) {
-  const [os, setOs] = useState(navigator.userAgent.includes("Windows") ? "windows" : "linux");
+  const [os, setOs] = useState(() => {
+    const ua = navigator.userAgent;
+    return ua.includes("Windows") ? "windows" : ua.includes("Mac") ? "mac" : "linux";
+  });
   const run = `--url ${SITE} --token ${token}`;
   return (
     <section className="card setup-panel">
@@ -43,14 +46,32 @@ function SetupPanel({ name, token, onClose }) {
 
       <p className="muted small">Run these on the computer you want to monitor. It needs Python 3.8 or newer.</p>
       <div className="tabs" role="tablist">
-        <button type="button" role="tab" className={os === "windows" ? "tab active" : "tab"} onClick={() => setOs("windows")}>
-          Windows (PowerShell)
-        </button>
-        <button type="button" role="tab" className={os === "linux" ? "tab active" : "tab"} onClick={() => setOs("linux")}>
-          Linux / macOS
-        </button>
+        {[["linux", "Linux server (AWS, Azure, GCP…)"], ["windows", "Windows (PowerShell)"], ["mac", "macOS / manual"]].map(
+          ([key, label]) => (
+            <button key={key} type="button" role="tab" aria-selected={os === key}
+                    className={os === key ? "tab active" : "tab"} onClick={() => setOs(key)}>
+              {label}
+            </button>
+          ))}
       </div>
-      {os === "windows" ? (
+      {os === "linux" && (
+        <>
+          <p className="small">
+            SSH into the server (e.g. your AWS EC2 instance) and run this one command. It installs Python and psutil
+            with the system package manager (Ubuntu, Debian, Amazon Linux, RHEL, Fedora, openSUSE), sends a test
+            report, and sets the agent up as a <strong>systemd service</strong> that keeps running after you log out
+            and starts again after a reboot.
+          </p>
+          <Copyable text={`curl -fsSL ${SITE}/agent/install.sh | sudo sh -s -- ${run}`} />
+          <p className="muted small">
+            No inbound ports or security-group changes are needed: the agent only makes outgoing HTTPS requests.
+            Check it with <code>systemctl status cloudpulse-agent</code>. Remove it with{" "}
+            <code>{`curl -fsSL ${SITE}/agent/install.sh | sudo sh -s -- --uninstall`}</code>. You can{" "}
+            <a href={`${SITE}/agent/install.sh`} target="_blank" rel="noreferrer">read the installer</a> first.
+          </p>
+        </>
+      )}
+      {os === "windows" && (
         <>
           <p className="small">1. Download the agent:</p>
           <Copyable text={`Invoke-WebRequest ${SITE}/agent/cloudpulse_agent.py -OutFile cloudpulse_agent.py`} />
@@ -59,14 +80,15 @@ function SetupPanel({ name, token, onClose }) {
           <p className="small">3. Start it (keep the window open):</p>
           <Copyable text={`py cloudpulse_agent.py ${run}`} />
         </>
-      ) : (
+      )}
+      {os === "mac" && (
         <>
           <p className="small">1. Download the agent:</p>
           <Copyable text={`curl -fsSLO ${SITE}/agent/cloudpulse_agent.py`} />
-          <p className="small">2. Install its one dependency:</p>
-          <Copyable text="python3 -m pip install --user psutil" />
-          <p className="small">3. Start it (keep the terminal open, or run it with nohup / as a service):</p>
-          <Copyable text={`python3 cloudpulse_agent.py ${run}`} />
+          <p className="small">2. Install its one dependency (in a virtual environment, which works everywhere):</p>
+          <Copyable text="python3 -m venv cloudpulse-env && cloudpulse-env/bin/pip install psutil" />
+          <p className="small">3. Start it (keep the terminal open):</p>
+          <Copyable text={`cloudpulse-env/bin/python cloudpulse_agent.py ${run}`} />
         </>
       )}
       <p className="muted small">
@@ -180,7 +202,7 @@ export default function MyServers() {
                 </tr>
               ))}
               {hosts.data && mine.length === 0 && (
-                <tr><td colSpan={5} className="muted">No servers yet. Add one above, for example your laptop.</td></tr>
+                <tr><td colSpan={5} className="muted">No servers yet. Add one above: your laptop, an AWS EC2 instance or any other cloud server.</td></tr>
               )}
             </tbody>
           </table>

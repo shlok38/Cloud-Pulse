@@ -432,8 +432,20 @@ Any user can monitor their **own** computer or server, on Windows, Linux or macO
 
 1. **My servers → Add server** (a name such as `my-laptop`). CloudPulse shows a secret token
    (`cpa_…`, shown once; only its SHA-256 hash is stored) and copy-paste commands.
-2. On that machine: download `https://<site>/agent/cloudpulse_agent.py`, `pip install psutil`,
-   and run `python cloudpulse_agent.py --url https://<site> --token cpa_…`.
+2. On that machine:
+   - **Linux cloud server (AWS EC2, Azure VM, Google Cloud, DigitalOcean, …):** one command,
+     `curl -fsSL https://<site>/agent/install.sh | sudo sh -s -- --url https://<site> --token cpa_…`.
+     [`install.sh`](frontend/public/agent/install.sh) installs Python 3 and psutil with the
+     system package manager (apt, dnf, yum or zypper; pip into `/opt/cloudpulse/lib` as a
+     fallback), stores the URL and token in `/etc/cloudpulse/agent.env` (root-only), sends a
+     test report, and creates the systemd service `cloudpulse-agent`. The service runs as an
+     unprivileged dynamic user, survives logout and reboots, and stops (no retry loop) if the
+     token is revoked. `--uninstall` removes it. Tested on Ubuntu 24.04, Debian 12 and Amazon
+     Linux 2023 (and the service under systemd on Ubuntu 24.04). No inbound ports or
+     security-group changes are needed: the agent only makes outgoing HTTPS requests.
+   - **Windows / macOS:** download `https://<site>/agent/cloudpulse_agent.py`, install psutil
+     (`py -m pip install psutil`, or a venv on macOS), and run
+     `python cloudpulse_agent.py --url https://<site> --token cpa_…` (runs while the window is open).
 3. Every 10 s the agent POSTs CPU, memory, disk and network to `/api/ingest`. The backend checks
    the token and value ranges and **publishes the readings to the Kafka topic
    `cloudpulse.metrics`**; the normal consumer stores them, checks thresholds and rules, and opens
