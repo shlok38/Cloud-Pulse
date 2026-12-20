@@ -283,9 +283,11 @@ docker compose ps                 # wait until backend/postgres/kafka/prometheus
 | Mailpit test inbox (emails sent by CloudPulse) | http://localhost:8025 |
 | Grafana (optional) | http://localhost:3001 (user `admin`, password from `.env`) |
 
-Kafka (9092) and PostgreSQL (5432) are **not** published to your laptop; you reach them with
-`docker compose exec` (see Verification). This avoids clashing with any local installs.
-If a port is already taken, change `FRONTEND_PORT` / `BACKEND_PORT` / `PROMETHEUS_PORT` in `.env`.
+Kafka (9092) is **not** published to your laptop. PostgreSQL is published only on
+`127.0.0.1:5433` for database tools such as pgAdmin (user `cloudpulse`, password from `.env`,
+database `cloudpulse`). You can also reach both with
+`docker compose exec` (see Verification). Port 5433 (not 5432) avoids clashing with a local PostgreSQL.
+If a port is already taken, change `FRONTEND_PORT` / `BACKEND_PORT` / `PROMETHEUS_PORT` / `POSTGRES_HOST_PORT` in `.env`.
 
 The first metrics appear 30–60 seconds after the stack is healthy.
 

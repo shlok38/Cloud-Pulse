@@ -18,6 +18,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cloudpulse_demo_password}
     volumes:
       - pgdata:/var/lib/postgresql/data
+    ports:
+      # For database tools on your laptop (pgAdmin, DBeaver): localhost:5433.
+      # Bound to 127.0.0.1 so other devices on your network cannot connect.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
