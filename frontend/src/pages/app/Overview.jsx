@@ -65,6 +65,38 @@ export default function Overview() {
   );
   const anySimulated = metrics.some((m) => m.source === "simulated");
   const firstName = user?.full_name?.split(" ")[0];
+  // Regular users only see servers they added; a new account has none yet.
+  const noServers = user?.role !== "admin" && status.data && allHosts.length === 0;
+
+  if (noServers) {
+    return (
+      <div className="page-stack">
+        <section className="card overall">
+          <div>
+            <h2>Welcome{firstName ? `, ${firstName}` : ""} 👋</h2>
+            <p className="muted small">Your dashboard is empty because you haven't added anything to monitor yet.</p>
+          </div>
+        </section>
+        <section className="card onboarding">
+          <h3>Add your first server</h3>
+          <p className="muted">
+            Give it a name, then run our small agent on that machine (Windows, Linux or macOS). Its CPU, memory,
+            disk and network appear here within about 20 seconds, and you get alerts when they cross a threshold.
+          </p>
+          <Link to="/app/servers" className="btn btn-primary">+ Add a server</Link>
+        </section>
+        <section className="card onboarding">
+          <h3>{siteCount > 0 ? `Websites: ${siteCount} monitored` : "Or check a website"}</h3>
+          <p className="muted">
+            {siteCount > 0
+              ? `${siteSummary?.up ?? 0} up, ${siteSummary?.down ?? 0} down.`
+              : "Add a URL and CloudPulse checks it every 30 seconds and emails you if it goes down."}
+          </p>
+          <Link to="/app/websites" className="btn btn-secondary">{siteCount > 0 ? "View websites" : "+ Add a website"}</Link>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="page-stack">
@@ -158,10 +190,12 @@ export default function Overview() {
         action={<Link to="/app/alerts" className="link-button">View all alerts →</Link>}
       />
 
-      <p className="muted small">
-        On Docker Desktop the monitored "host" is Docker's Linux VM. Network throughput is measured inside the
-        Node Exporter container's network namespace (see README → Limitations).
-      </p>
+      {user?.role === "admin" && (
+        <p className="muted small">
+          On Docker Desktop the monitored "host" is Docker's Linux VM. Network throughput is measured inside the
+          Node Exporter container's network namespace (see README → Limitations).
+        </p>
+      )}
     </div>
   );
 }

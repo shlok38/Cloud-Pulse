@@ -184,9 +184,12 @@ class Database:
                 FROM users u
                 WHERE u.is_active AND u.email_alerts
                   AND (u.alert_min_severity = 'warning' OR %(severity)s = 'critical')
-                  AND (%(metric)s <> 'website_down'
-                       OR u.id = (SELECT w.owner_id FROM websites w WHERE w.name = %(host)s))
-                  AND COALESCE((SELECT h.owner_id FROM hosts h WHERE h.name = %(host)s), u.id) = u.id
+                  -- website alerts go to the site's owner, server alerts to the server's owner;
+                  -- shared servers (no owner, e.g. docker-host) only alert admins
+                  AND CASE WHEN %(metric)s = 'website_down'
+                           THEN u.id = (SELECT w.owner_id FROM websites w WHERE w.name = %(host)s)
+                           ELSE COALESCE((SELECT h.owner_id FROM hosts h WHERE h.name = %(host)s) = u.id,
+                                         u.role = 'admin') END
                   AND NOT EXISTS (
                       SELECT 1 FROM notifications n
                       WHERE n.user_id = u.id AND n.kind = 'alert' AND n.host = %(host)s
@@ -245,7 +248,8 @@ class Database:
             ).fetchall()
 
     def history(self, metric: str, minutes: int, limit: int, host: str | None = None,
-                exclude: list[str] | None = None) -> list[dict]:
+                only: list[str] | None = None) -> list[dict]:
+        """Recent points, oldest first. With `only`, just those hosts (a regular user's own servers)."""
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             return conn.execute(
                 """
@@ -254,31 +258,31 @@ class Database:
                     FROM metrics
                     WHERE metric = %(metric)s AND collected_at >= now() - make_interval(mins => %(minutes)s)
                       AND (%(host)s::text IS NULL OR host = %(host)s)
-                      AND NOT (host = ANY(%(exclude)s))
+                      AND (%(all)s OR host = ANY(%(only)s))
                     ORDER BY collected_at DESC
                     LIMIT %(limit)s
                 ) recent
                 ORDER BY collected_at ASC
                 """,
-                {"metric": metric, "minutes": minutes, "limit": limit, "host": host, "exclude": exclude or []},
+                {"metric": metric, "minutes": minutes, "limit": limit, "host": host,
+                 "all": only is None, "only": only or []},
             ).fetchall()
 
     def list_alerts(self, status: str, limit: int, host: str | None = None,
                     viewer_id: int | None = None) -> list[dict]:
-        """Alerts, newest first. With viewer_id (a non-admin user), website-down alerts are
-        limited to websites that user owns, and alerts of servers other users own are hidden."""
+        """Alerts, newest first. With viewer_id (a non-admin user), only alerts of that user's
+        own websites and own servers are returned."""
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             return conn.execute(
                 """
                 SELECT * FROM alerts a
                 WHERE (%(status)s = 'all' OR a.status = %(status)s)
                   AND (%(host)s::text IS NULL OR a.host = %(host)s)
-                  AND (%(viewer)s::bigint IS NULL OR a.metric <> 'website_down'
-                       OR EXISTS (SELECT 1 FROM websites w
-                                  WHERE w.name = a.host AND w.owner_id = %(viewer)s))
                   AND (%(viewer)s::bigint IS NULL
-                       OR COALESCE((SELECT h.owner_id FROM hosts h WHERE h.name = a.host), %(viewer)s)
-                          = %(viewer)s)
+                       OR (a.metric = 'website_down' AND EXISTS (
+                               SELECT 1 FROM websites w WHERE w.name = a.host AND w.owner_id = %(viewer)s))
+                       OR (a.metric <> 'website_down' AND EXISTS (
+                               SELECT 1 FROM hosts h WHERE h.name = a.host AND h.owner_id = %(viewer)s)))
                 ORDER BY a.triggered_at DESC, a.id DESC LIMIT %(limit)s
                 """,
                 {"status": status, "host": host, "limit": limit, "viewer": viewer_id},
@@ -595,7 +599,9 @@ class Database:
                 SELECT {self.RULE_COLUMNS}, u.email, u.full_name
                 FROM alert_rules r JOIN users u ON u.id = r.user_id
                 WHERE r.enabled AND u.is_active AND r.metric = %s AND (r.host IS NULL OR r.host = %s)
-                  AND COALESCE((SELECT h.owner_id FROM hosts h WHERE h.name = %s), r.user_id) = r.user_id
+                  -- own servers only; admins may also watch shared servers (no owner)
+                  AND COALESCE((SELECT h.owner_id FROM hosts h WHERE h.name = %s),
+                               CASE WHEN u.role = 'admin' THEN r.user_id END) = r.user_id
                 """,
                 (event.metric, event.host, event.host),
             ).fetchall()
@@ -750,7 +756,7 @@ class Database:
     # ---------- monitored hosts ----------
 
     def list_hosts(self, viewer_id: int | None = None) -> list[dict]:
-        """All servers, or with viewer_id only shared ones (no owner) plus that user's own."""
+        """All servers, or with viewer_id only the servers that user added."""
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             return conn.execute(
                 """
@@ -758,18 +764,11 @@ class Database:
                        h.agent_info, h.created_by, h.created_at,
                        (SELECT max(collected_at) FROM metrics m WHERE m.host = h.name) AS last_metric_at
                 FROM hosts h LEFT JOIN users u ON u.id = h.owner_id
-                WHERE %(viewer)s::bigint IS NULL OR h.owner_id IS NULL OR h.owner_id = %(viewer)s
+                WHERE %(viewer)s::bigint IS NULL OR h.owner_id = %(viewer)s
                 ORDER BY h.builtin DESC, h.owner_id NULLS FIRST, h.name
                 """,
                 {"viewer": viewer_id},
             ).fetchall()
-
-    def hidden_hosts(self, viewer_id: int) -> list[str]:
-        """Names of servers owned by other users (a regular user must not see them)."""
-        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
-            return [r["name"] for r in conn.execute(
-                "SELECT name FROM hosts WHERE owner_id IS NOT NULL AND owner_id <> %s", (viewer_id,)
-            ).fetchall()]
 
     def add_agent_host(self, name: str, owner_id: int, created_by: str, token_hash: str) -> dict | None:
         """A user's own server that pushes metrics with the agent. None if the name is taken."""

@@ -200,11 +200,11 @@ def test_servers_are_private_to_their_owner(client_with):
     client_with(db, user=OTHER).post("/api/servers", json={"name": "others-box"})
     viewer = client_with(db, user=VIEWER)
     names = [h["name"] for h in viewer.get("/api/hosts").json()["hosts"]]
-    assert "others-box" not in names and "docker-host" in names
+    assert names == []    # regular users see only servers they added: no shared docker-host either
     assert viewer.get("/api/status?host=others-box").status_code == 404
     assert viewer.get("/api/metrics/history?metric=cpu_percent&host=others-box").status_code == 404
     viewer.get("/api/metrics/history?metric=cpu_percent")
-    assert db.history_exclude == ["others-box"]
+    assert db.history_only == []
     assert viewer.delete("/api/servers/others-box").status_code == 404
     assert viewer.post("/api/servers/others-box/token").status_code == 404
     # rules can't target someone else's server
@@ -221,3 +221,16 @@ def test_exporter_servers_cannot_be_removed_through_the_user_endpoint(client_wit
     db = ServersDB()
     assert client_with(db, user=ADMIN).delete("/api/servers/docker-host").status_code == 404
     assert datetime.now(timezone.utc)  # keep imports used
+
+
+def test_new_user_sees_no_servers_but_admin_sees_all(client_with):
+    db = ServersDB()
+    viewer = client_with(db, user=VIEWER)
+    body = viewer.get("/api/status").json()
+    assert body["all_hosts"] == [] and body["metrics"] == []
+    assert body["message"] == "You haven't added a server yet."
+    assert viewer.get("/api/status?host=docker-host").status_code == 404
+    assert viewer.get("/api/metrics/history?metric=cpu_percent&host=docker-host").status_code == 404
+    viewer.post("/api/servers", json={"name": "mine"})
+    assert client_with(db, user=VIEWER).get("/api/status").json()["all_hosts"] == ["mine"]
+    assert "docker-host" in client_with(db, user=ADMIN).get("/api/status").json()["all_hosts"]

@@ -458,7 +458,9 @@ RULES_PER_USER = 20
 
 
 def _check_rule_host(db: Database, body: AlertRuleIn, user: dict) -> None:
-    if body.host is not None and (db.get_host(body.host) is None or body.host in hidden_hosts_for(db, user)):
+    allowed = own_hosts_for(db, user)
+    if body.host is not None and (db.get_host(body.host) is None
+                                  or (allowed is not None and body.host not in allowed)):
         raise HTTPException(status_code=422, detail=f"Unknown server '{body.host}'. Pick one from the list.")
 
 
@@ -507,9 +509,9 @@ def visible_hosts(registered: list[str], latest: list[dict], now: datetime) -> l
     return list(registered) + sorted(fresh - set(registered))
 
 
-def hidden_hosts_for(db: Database, user: dict) -> set[str]:
-    """Servers this user must not see: other users' own servers (admins see everything)."""
-    return set() if user["role"] == "admin" else set(db.hidden_hosts(user["id"]))
+def own_hosts_for(db: Database, user: dict) -> set[str] | None:
+    """Servers a user may see: None for admins (everything), else only the servers they added."""
+    return None if user["role"] == "admin" else {h["name"] for h in db.list_hosts(user["id"])}
 
 
 @app.get("/api/status")
@@ -517,11 +519,13 @@ def status(host: str | None = Query(None, max_length=64, description="Only this 
            db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
     """Health of the MONITORED infrastructure: latest value + level for each metric."""
     now = datetime.now(timezone.utc)
-    hidden = hidden_hosts_for(db, user)
-    latest = [row for row in db.latest_metrics() if row["host"] not in hidden]
+    is_admin = user["role"] == "admin"
+    registered = [h["name"] for h in db.list_hosts(None if is_admin else user["id"])]
+    latest = [row for row in db.latest_metrics() if is_admin or row["host"] in registered]
     thresholds = {t["metric"]: t for t in db.get_thresholds()}
-    registered = [h["name"] for h in db.list_hosts(None if user["role"] == "admin" else user["id"])]
-    all_hosts = [h for h in visible_hosts(registered, latest, now) if h not in hidden]
+    # Admins also see unregistered hosts that are still sending (e.g. simulated mode);
+    # a regular user sees only the servers they added.
+    all_hosts = visible_hosts(registered, latest, now) if is_admin else registered
     if host is not None and host not in all_hosts:
         raise HTTPException(status_code=404, detail=f"Unknown host '{host}'.")
     hosts = [host] if host else all_hosts
@@ -558,15 +562,16 @@ def status(host: str | None = Query(None, max_length=64, description="Only this 
         "metrics": metrics,
         "stale_after_seconds": settings.stale_after_seconds,
         "message": None if any(m["value"] is not None for m in metrics)
-        else "No metrics received yet. Is the collector running?",
+        else ("You haven't added a server yet." if not all_hosts and not is_admin
+              else "No metrics received yet. Is the collector (or agent) running?"),
         "generated_at": now.isoformat(),
     }
 
 
 @app.get("/api/metrics/latest")
 def metrics_latest(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
-    hidden = hidden_hosts_for(db, user)
-    return {"metrics": [row for row in db.latest_metrics() if row["host"] not in hidden]}
+    allowed = own_hosts_for(db, user)
+    return {"metrics": [row for row in db.latest_metrics() if allowed is None or row["host"] in allowed]}
 
 
 @app.get("/api/metrics/history")
@@ -578,10 +583,10 @@ def metrics_history(
     db: Database = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    hidden = hidden_hosts_for(db, user)
-    if host is not None and host in hidden:
+    allowed = own_hosts_for(db, user)
+    if host is not None and allowed is not None and host not in allowed:
         raise HTTPException(status_code=404, detail=f"Unknown host '{host}'.")
-    points = db.history(metric, minutes, limit, host, exclude=sorted(hidden))
+    points = db.history(metric, minutes, limit, host, only=None if allowed is None else sorted(allowed))
     return {"metric": metric, "unit": METRIC_UNITS[metric], "minutes": minutes, "host": host,
             "count": len(points), "points": points}
 
@@ -614,7 +619,7 @@ def sync_targets(db: Database) -> bool:
 @app.get("/api/hosts")
 def list_hosts(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
     """Servers this user can see, with Prometheus scrape health (exporter servers) and the time
-    of their last metric. Regular users get shared servers plus their own agent servers."""
+    of their last metric. Regular users get only the servers they added."""
     health = hosts_mod.fetch_scrape_health(settings.prometheus_url)
     now = datetime.now(timezone.utc)
     rows = []

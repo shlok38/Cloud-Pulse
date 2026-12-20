@@ -52,6 +52,8 @@ VIEWER_ID=$(echo "$SIGNUP" | sed -n 's/.*"user":{"id":\([0-9]*\).*/\1/p')
 [ -n "$VTOKEN" ] && pass "sign-up creates a user and session" || fail "sign-up failed: $SIGNUP"
 [ "$(code_of -H "Authorization: Bearer $VTOKEN" "$API/api/status")" = "200" ] && pass "user can view status" \
   || fail "user could not view status"
+curl -fsS -H "Authorization: Bearer $VTOKEN" "$API/api/status" | grep -q '"all_hosts":\[\]' \
+  && pass "new user sees no servers (not docker-host)" || fail "new user can see servers they did not add"
 [ "$(code_of -H "Authorization: Bearer $VTOKEN" "$API/api/admin/users")" = "403" ] \
   && pass "user is blocked from the admin API (403)" || fail "user reached the admin API"
 RULE=$(curl -s -H "Authorization: Bearer $VTOKEN" -H 'Content-Type: application/json' -X POST "$API/api/rules" \

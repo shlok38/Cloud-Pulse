@@ -122,6 +122,9 @@ def test_old_session_rejected_after_password_change(monkeypatch):
 class AccountDB(FakeDB):
     def __init__(self, password_hash=None):
         super().__init__()
+        self.hosts.append({"id": 2, "name": "my-box", "address": None, "builtin": False, "kind": "agent",
+                           "owner_id": VIEWER["id"], "created_by": VIEWER["email"], "created_at": NOW,
+                           "last_metric_at": None})
         self.rules = []
         self.password_hash = password_hash
         self.resets = []      # dicts: token_hash, user_id, used
@@ -179,7 +182,7 @@ class AccountDB(FakeDB):
         return len(self.rules) < before
 
 
-RULE = {"name": "High memory", "metric": "memory_percent", "host": "docker-host", "operator": "above",
+RULE = {"name": "High memory", "metric": "memory_percent", "host": "my-box", "operator": "above",
         "threshold": 60, "duration_minutes": 2}
 
 
@@ -195,6 +198,7 @@ def test_rules_crud_and_ownership(client_with):
 
     assert client.put(f"/api/rules/{rule_id}", json={**RULE, "threshold": 75}).json()["threshold"] == 75
     assert client.post("/api/rules", json={**RULE, "host": "no-such-server"}).status_code == 422
+    assert client.post("/api/rules", json={**RULE, "host": "docker-host"}).status_code == 422  # shared: admins only
     assert client.post("/api/rules", json={**RULE, "host": None}).status_code == 201  # any server
 
     other = client_with(db, user=ADMIN)

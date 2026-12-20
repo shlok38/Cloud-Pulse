@@ -28,10 +28,7 @@ class FakeDB:
     def list_hosts(self, viewer_id=None):
         self._check()
         return [h for h in self.hosts
-                if viewer_id is None or h.get("owner_id") in (None, viewer_id)]
-
-    def hidden_hosts(self, viewer_id):
-        return [h["name"] for h in self.hosts if h.get("owner_id") not in (None, viewer_id)]
+                if viewer_id is None or h.get("owner_id") == viewer_id]
 
     def get_host(self, name):
         return next((h for h in self.hosts if h["name"] == name), None)
@@ -64,10 +61,10 @@ class FakeDB:
         self._check()
         return THRESHOLDS
 
-    def history(self, metric, minutes, limit, host=None, exclude=None):
+    def history(self, metric, minutes, limit, host=None, only=None):
         self._check()
         self.history_args = (metric, minutes, limit, host)
-        self.history_exclude = exclude
+        self.history_only = only
         return []
 
     def list_alerts(self, status, limit, host=None, viewer_id=None):

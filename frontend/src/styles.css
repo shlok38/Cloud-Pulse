@@ -558,3 +558,6 @@ tr.selected-row td { background: color-mix(in srgb, var(--brand) 12%, transparen
   color: var(--text-secondary); font: inherit; }
 .tab.active { color: var(--text-primary); border-bottom-color: var(--brand); font-weight: 600; }
 .setup-panel { border-color: var(--brand); }
+
+.onboarding { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.onboarding h3, .onboarding p { margin: 0; }

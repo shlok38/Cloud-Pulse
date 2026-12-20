@@ -442,11 +442,13 @@ Any user can monitor their **own** computer or server, on Windows, Linux or macO
 Why push instead of Prometheus pulling? The user doesn't have to open a port to the internet,
 it works behind home routers and on Windows, and users can't make the server's Prometheus
 contact arbitrary addresses. (Admins can still add Node Exporter servers on Admin → Servers;
-those are shared with everyone.)
+those, like the built-in `docker-host`, are visible to admins only.)
 
-Privacy: a user's servers, their metrics, history and alerts are visible only to that user
-and admins. Threshold-alert emails for such a server go only to its owner, and other users'
-"any server" rules ignore it. Limits: 5 servers per user (admins unlimited), at most one
+Privacy: **a regular user sees only the servers they added.** A new account starts with an
+empty dashboard and an "Add your first server" button. A user's servers, their metrics,
+history and alerts are visible only to that user and admins. Threshold-alert emails for a
+user's server go only to its owner; alerts for admin servers (e.g. `docker-host`) go only to
+admins. "Any server" rules match only the rule owner's own servers. Limits: 5 servers per user (admins unlimited), at most one
 report per server every 5 seconds. "New token" replaces a lost or leaked token; removing the
 server revokes it.
 
@@ -488,7 +490,7 @@ uses this).
 ### My alert rules (personal alerts)
 
 Every user can create their own rules on **My alert rules**, separate from the admin's global
-thresholds, e.g. *"email me if Memory usage on docker-host is above 60 % for 2 minutes"*.
+thresholds, e.g. *"email me if Memory usage on my-laptop is above 60 % for 2 minutes"*.
 
 - A rule has a metric, a server (or **any server**), **above/below**, a threshold (percent, or
   KB/s for network) and a duration of 0–60 minutes. Up to 20 rules per user.

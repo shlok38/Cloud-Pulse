@@ -94,7 +94,6 @@ export default function MyServers() {
   const [setup, setSetup] = useState(null); // {name, token}
 
   const mine = (hosts.data?.hosts || []).filter((h) => h.kind === "agent" && h.mine);
-  const shared = (hosts.data?.hosts || []).filter((h) => !h.owner_id);
 
   async function add(e) {
     e.preventDefault();
@@ -186,11 +185,7 @@ export default function MyServers() {
             </tbody>
           </table>
         </div>
-        {shared.length > 0 && (
-          <p className="muted small">
-            Shared servers everyone can see: {shared.map((h) => h.name).join(", ")}.
-          </p>
-        )}
+        <p className="muted small">Only you (and CloudPulse admins) can see your servers and their data.</p>
       </section>
     </div>
   );
