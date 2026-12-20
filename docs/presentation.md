@@ -54,6 +54,15 @@ label, and the collector's PromQL queries group `by (host)`, so one query return
 every server. Each value becomes a Kafka event keyed by host, and the dashboard gets a tab per
 server. Thresholds are shared by all servers.
 
+## 5c. Website checks
+Every user adds their own URLs (they see and get emails only for their own; admins see all;
+public addresses only); the collector requests each one every 30 seconds and publishes the result
+(up/down, HTTP code, response time, error) to a third Kafka topic, `cloudpulse.checks`. The
+backend stores the results, shows uptime and response-time charts, and opens a "website down"
+alert after 3 failed checks in a row, which reaches users' inboxes through the same alert
+topic and notifier. One producer, several topics, several consumer groups: the same
+event-driven pattern applied to a second kind of monitoring.
+
 ## 6. Accounts and roles
 Visitors see a public landing page and can sign up. Signed-in users view the dashboard; admins
 also manage users, change thresholds, and read an audit log. Passwords are bcrypt-hashed,
@@ -106,3 +115,6 @@ data retention, and live updates via Server-Sent Events.
 - *How does Prometheus learn about a server added in the website?* File-based service discovery
   (`file_sd_configs`): the backend writes the list of servers to a JSON file on a volume shared
   with Prometheus, which re-reads it every 10 seconds.
+- *How is a website check different from Prometheus metrics?* Prometheus pulls numbers from
+  exporters; a website check is a synthetic request from outside, like a user visiting the page.
+  It catches problems the server's own metrics can't show (DNS, TLS certificate, a crashed web app).

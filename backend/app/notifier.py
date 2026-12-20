@@ -55,6 +55,7 @@ def parse_alert_event(raw: bytes) -> dict:
             "trigger_value": float(data["trigger_value"]),
             "unit": str(data["unit"]),
             "triggered_at": triggered_at,
+            "message": str(data.get("message") or "")[:500],
         }
     except (TypeError, ValueError) as exc:
         raise ValueError(f"bad field value: {exc}") from exc

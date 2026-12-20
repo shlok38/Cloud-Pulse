@@ -53,6 +53,10 @@ export default function Overview() {
     [selected, current]);
   const [alerts, loadAlerts] = useLoader(() => api.alerts("active", 5, current || undefined), [current]);
   const [thresholds, loadThresholds] = useLoader(() => api.thresholds(), []);
+  const [sites, loadSites] = useLoader(() => api.websites(), []);
+  usePolling([loadSites], 15000);
+  const siteSummary = sites.data?.summary;
+  const siteCount = sites.data?.websites?.length || 0;
   usePolling([loadStatus, loadHistory, loadAlerts], 5000);
   usePolling([loadThresholds], 30000);
 
@@ -117,6 +121,23 @@ export default function Overview() {
           <MetricCard key={`${m.host}-${m.metric}`} m={m} selected={m.metric === selected} onSelect={setSelected} />
         ))}
       </div>
+
+      {siteCount > 0 && siteSummary && (
+        <section className="card section-head">
+          <div className="site-summary">
+            <strong>Websites</strong>
+            <span className="badge badge-ok"><span aria-hidden="true" className="badge-icon">✓</span>{siteSummary.up} up</span>
+            {siteSummary.down > 0 && (
+              <span className="badge badge-critical"><span aria-hidden="true" className="badge-icon">✕</span>{siteSummary.down} down</span>
+            )}
+            {siteSummary.failing > 0 && (
+              <span className="badge badge-warning"><span aria-hidden="true" className="badge-icon">!</span>{siteSummary.failing} failing</span>
+            )}
+            {siteSummary.unknown > 0 && <span className="muted small">{siteSummary.unknown} waiting for first check</span>}
+          </div>
+          <Link to="/app/websites" className="link-button">View websites →</Link>
+        </section>
+      )}
 
       <HistoryChart
         metric={selected}

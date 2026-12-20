@@ -3,6 +3,7 @@ import ProtectedRoute, { GuestOnly } from "./auth/ProtectedRoute.jsx";
 import AppLayout from "./layouts/AppLayout.jsx";
 import Audit from "./pages/admin/Audit.jsx";
 import Hosts from "./pages/admin/Hosts.jsx";
+import Websites from "./pages/app/Websites.jsx";
 import System from "./pages/admin/System.jsx";
 import Thresholds from "./pages/admin/Thresholds.jsx";
 import Users from "./pages/admin/Users.jsx";
@@ -26,6 +27,7 @@ export default function App() {
       <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
         <Route path="/app" element={<Overview />} />
         <Route path="/app/alerts" element={<AlertsPage />} />
+        <Route path="/app/websites" element={<Websites />} />
         <Route path="/app/settings" element={<Settings />} />
 
         {/* Administrators only */}

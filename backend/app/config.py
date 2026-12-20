@@ -17,7 +17,10 @@ class Settings:
     alert_confirm_count: int
     prometheus_url: str
     targets_file: str
+    kafka_checks_topic: str
+    websites_file: str
     stale_after_seconds: int
+    websites_per_user: int
     start_consumer: bool
     jwt_secret: str
     jwt_expire_minutes: int
@@ -76,7 +79,11 @@ def load_settings() -> Settings:
         prometheus_url=os.getenv("PROMETHEUS_URL", "http://prometheus:9090").strip(),
         # JSON file shared with Prometheus (file_sd_configs). Empty = don't write one.
         targets_file=os.getenv("PROMETHEUS_TARGETS_FILE", "").strip(),
+        kafka_checks_topic=os.getenv("KAFKA_CHECKS_TOPIC", "cloudpulse.checks"),
+        # JSON list of websites, shared with the collector (which does the checks). Empty = off.
+        websites_file=os.getenv("WEBSITES_FILE", "").strip(),
         stale_after_seconds=int(os.getenv("STALE_AFTER_SECONDS", "60")),
+        websites_per_user=int(os.getenv("WEBSITES_PER_USER", "10")),
         start_consumer=_bool("START_CONSUMER", "true"),
         jwt_secret=jwt_secret,
         jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "480")),

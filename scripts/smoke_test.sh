@@ -85,6 +85,24 @@ wait_for "Prometheus picked up the new server from the targets file" in_promethe
 [ "$(code_of "${AUTH[@]}" -X DELETE "$API/api/admin/hosts/smoke-host")" = "200" ] \
   && pass "admin removed the server" || fail "could not remove the server"
 
+echo "4c) Website checks"
+[ "$(code_of "${AUTH[@]}" -X POST "$API/api/websites" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-site","url":"not-a-url"}')" = "422" ] \
+  && pass "invalid website URL rejected (422)" || fail "invalid website URL was accepted"
+# Remove a leftover from an interrupted run, then add with a URL no real website uses.
+code_of "${AUTH[@]}" -X DELETE "$API/api/websites/smoke-site" >/dev/null || true
+CODE=$(code_of "${AUTH[@]}" -X POST "$API/api/websites" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-site","url":"http://frontend/?smoke-test"}')
+[ "$CODE" = "201" ] && pass "admin added a website (the CloudPulse site itself)" \
+  || fail "could not add a website (HTTP $CODE)"
+[ "$(code_of -H "Authorization: Bearer $VTOKEN" -X POST "$API/api/websites" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-internal","url":"http://postgres:5432"}')" = "422" ] \
+  && pass "regular user cannot add an internal address (422)" || fail "regular user added an internal address"
+site_up() { curl -fsS "${AUTH[@]}" "$API/api/websites" | grep -q '"name":"smoke-site"[^}]*"state":"up"'; }
+wait_for "website check went through Kafka (cloudpulse.checks) and shows UP" site_up
+[ "$(code_of "${AUTH[@]}" -X DELETE "$API/api/websites/smoke-site")" = "200" ] \
+  && pass "admin removed the website" || fail "could not remove the website"
+
 echo "5) PostgreSQL has rows"
 ROWS=$(docker compose exec -T postgres psql -U "${POSTGRES_USER:-cloudpulse}" -d "${POSTGRES_DB:-cloudpulse}" \
   -tAc "SELECT count(*) FROM metrics")

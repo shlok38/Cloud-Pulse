@@ -3,6 +3,7 @@ export const METRIC_LABELS = {
   memory_percent: "Memory usage",
   disk_percent: "Disk usage (/)",
   network_bytes_per_sec: "Network throughput",
+  website_down: "Website down",
 };
 
 export const METRIC_ORDER = ["cpu_percent", "memory_percent", "disk_percent", "network_bytes_per_sec"];
@@ -11,6 +12,7 @@ export function formatValue(value, unit) {
   if (value === null || value === undefined || Number.isNaN(value)) return "—";
   if (unit === "percent") return `${value.toFixed(1)} %`;
   if (unit === "bytes_per_second") return formatBytesPerSec(value);
+  if (unit === "status") return value > 0 ? `HTTP ${value}` : "no response";
   return String(value);
 }
 

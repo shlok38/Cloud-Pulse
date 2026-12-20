@@ -19,8 +19,10 @@ import math
 import os
 import random
 import signal
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import requests
@@ -175,6 +177,114 @@ class SimulatedSource:
         return dict(s)
 
 
+# ---------- website checks ----------
+
+USER_AGENT = "CloudPulse-Checker/1.0 (college monitoring project)"
+
+
+def load_websites(path: str) -> list[dict]:
+    """Read [{"name", "url"}] from the file the backend writes. Missing/broken file -> []."""
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("Could not read websites file %s: %s", path, exc)
+        return []
+    if not isinstance(data, list):
+        return []
+    return [{"name": str(d["name"]), "url": str(d["url"])} for d in data
+            if isinstance(d, dict) and d.get("name") and str(d.get("url", "")).startswith(("http://", "https://"))]
+
+
+def describe_error(exc: Exception) -> str:
+    """Short, human-readable reason a check failed."""
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "SSL/TLS certificate problem"
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "connection timed out"
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return "no response before the timeout"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        text = str(exc)
+        if "Name or service not known" in text or "getaddrinfo" in text or "NameResolution" in text:
+            return "domain name not found (DNS)"
+        if "refused" in text.lower():
+            return "connection refused"
+        return "could not connect"
+    if isinstance(exc, requests.exceptions.TooManyRedirects):
+        return "too many redirects"
+    return f"{type(exc).__name__}"
+
+
+def check_website(site: dict, timeout: float = 10.0, get=requests.get,
+                  now: datetime | None = None) -> dict:
+    """GET the URL once and return a check event. UP means a response with status < 400."""
+    started = time.monotonic()
+    status_code = None
+    error = None
+    try:
+        resp = get(site["url"], timeout=timeout, allow_redirects=True, stream=True,
+                   headers={"User-Agent": USER_AGENT})
+        status_code = resp.status_code
+        resp.close()  # only the status matters; don't download the page
+        if status_code >= 400:
+            error = f"HTTP {status_code}"
+    except requests.RequestException as exc:
+        error = describe_error(exc)
+    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    return {
+        "event_id": str(uuid.uuid4()),
+        "website": site["name"],
+        "url": site["url"],
+        "up": error is None,
+        "status_code": status_code,
+        "response_ms": elapsed_ms if status_code is not None else None,
+        "error": error,
+        "checked_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+    }
+
+
+class WebsiteChecker(threading.Thread):
+    """Every `interval` seconds: check every website in the file, publish results to Kafka."""
+
+    def __init__(self, producer, topic: str, websites_file: str, interval: float, stop: dict,
+                 timeout: float = 10.0):
+        super().__init__(name="website-checker", daemon=True)
+        self.producer = producer
+        self.topic = topic
+        self.websites_file = websites_file
+        self.interval = interval
+        self.timeout = timeout
+        self.stop = stop
+
+    def run_once(self) -> list[dict]:
+        sites = load_websites(self.websites_file)
+        if not sites:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(sites))) as pool:
+            events = list(pool.map(lambda s: check_website(s, self.timeout), sites))
+        for event in events:
+            self.producer.produce(self.topic, key=event["website"], value=json.dumps(event))
+        self.producer.flush(10)
+        log.info("Checked %d website(s): %s", len(events),
+                 ", ".join(f"{e['website']}={'UP' if e['up'] else 'DOWN'}" for e in events))
+        return events
+
+    def run(self) -> None:
+        while not self.stop["flag"]:
+            started = time.monotonic()
+            try:
+                self.run_once()
+            except Exception as exc:  # noqa: BLE001 - keep checking
+                log.warning("Website check cycle failed: %s", exc)
+            while not self.stop["flag"] and time.monotonic() - started < self.interval:
+                time.sleep(0.5)
+
+
 def ensure_topic(bootstrap: str, topic: str, stop: dict) -> None:
     """Create the Kafka topic if it does not exist, retrying until Kafka is reachable."""
     admin = AdminClient({"bootstrap.servers": bootstrap})
@@ -224,6 +334,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_signal)
 
     ensure_topic(bootstrap, topic, stop)
+    checks_topic = os.getenv("KAFKA_CHECKS_TOPIC", "cloudpulse.checks")
+    websites_file = os.getenv("WEBSITES_FILE", "").strip()
+    if websites_file:
+        ensure_topic(bootstrap, checks_topic, stop)
+        checker_producer = Producer({"bootstrap.servers": bootstrap, "client.id": "cloudpulse-checker",
+                                     "acks": "all", "message.timeout.ms": 30000})
+        check_interval = max(float(os.getenv("WEBSITE_CHECK_INTERVAL_SECONDS", "30")), 5.0)
+        WebsiteChecker(checker_producer, checks_topic, websites_file, check_interval, stop).start()
+        log.info("Website checks every %ss from %s, publishing to topic '%s'", check_interval,
+                 websites_file, checks_topic)
     producer = Producer({
         "bootstrap.servers": bootstrap,
         "client.id": "cloudpulse-collector",

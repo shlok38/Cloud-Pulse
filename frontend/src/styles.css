@@ -526,3 +526,14 @@ img.avatar { object-fit: cover; }
   padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;
   white-space: pre-wrap; word-break: break-all; margin: 6px 0 12px; }
 .alert-success { background: var(--ok-bg); color: var(--ok-text); }
+
+/* ---------- website checks ---------- */
+.uptime-bar { display: flex; gap: 2px; height: 28px; align-items: stretch; margin: 6px 0 14px; overflow: hidden; }
+.uptime-bar span { flex: 1 1 0; min-width: 3px; max-width: 14px; border-radius: 3px; }
+.uptime-bar .up { background: var(--status-good); }
+.uptime-bar .down { background: var(--status-critical); }
+tr.clickable { cursor: pointer; }
+tr.clickable:hover td { background: var(--surface-2); }
+tr.selected-row td { background: color-mix(in srgb, var(--brand) 12%, transparent); }
+.url-cell { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-summary { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }

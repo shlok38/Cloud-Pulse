@@ -43,7 +43,9 @@ from .models import (
     SignupRequest,
     ThresholdUpdate,
     UserUpdate,
+    WebsiteCreate,
     check_password_strength,
+    internal_url_reason,
     validate_threshold_for_metric,
 )
 from .notifications import build_test_email
@@ -83,15 +85,17 @@ async def lifespan(app: FastAPI):
             log.error("Could not seed admin account: %s", exc)
         try:
             sync_targets(db)
+            sync_websites(db)
         except Exception as exc:  # noqa: BLE001
-            log.error("Could not write Prometheus targets file: %s", exc)
+            log.error("Could not write the shared config files: %s", exc)
     app.state.db = db
     app.state.consumer = None
     if settings.start_consumer:
         from .consumer import MetricConsumer  # imported here so tests need no Kafka
 
         consumer = MetricConsumer(db, settings.kafka_bootstrap_servers,
-                                  settings.kafka_topic, settings.kafka_consumer_group)
+                                  settings.kafka_topic, settings.kafka_consumer_group,
+                                  checks_topic=settings.kafka_checks_topic if settings.websites_file else None)
         consumer.start()
         app.state.consumer = consumer
     app.state.publisher = None
@@ -457,9 +461,10 @@ def alerts(
     limit: int = Query(50, ge=1, le=500),
     host: str | None = Query(None, max_length=64, description="Only this host"),
     db: Database = Depends(get_db),
-    _user: dict = Depends(get_current_user),
+    user: dict = Depends(get_current_user),
 ):
-    rows = db.list_alerts(status, limit, host)
+    viewer = None if user["role"] == "admin" else user["id"]
+    rows = db.list_alerts(status, limit, host, viewer_id=viewer)
     return {"status": status, "count": len(rows), "alerts": rows}
 
 
@@ -482,6 +487,92 @@ def list_hosts(db: Database = Depends(get_db), _user: dict = Depends(get_current
                                                            "last_scrape": None}),
                      "receiving": bool(last) and (now - last).total_seconds() <= settings.stale_after_seconds})
     return {"hosts": rows, "prometheus_reachable": bool(health), "targets_file_enabled": bool(settings.targets_file)}
+
+
+# ---------- website checks ----------
+
+def sync_websites(db: Database) -> bool:
+    """Rewrite the websites file the collector's checker reads."""
+    return hosts_mod.write_websites_file(settings.websites_file, db.list_websites())
+
+
+def _can_see_website(user: dict, site: dict) -> bool:
+    return user["role"] == "admin" or site.get("owner_id") == user["id"]
+
+
+@app.get("/api/websites")
+def list_websites(db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Websites with current state (up/down/unknown), last check, 24 h uptime and response time.
+
+    Regular users get their own websites; admins get everyone's (with the owner's email).
+    """
+    is_admin = user["role"] == "admin"
+    now = datetime.now(timezone.utc)
+    stale_after = max(settings.stale_after_seconds, 120)  # checks run every 30 s
+    rows = []
+    for w in db.list_websites(None if is_admin else user["id"]):
+        last = w["last_checked_at"]
+        if last is None or (now - last).total_seconds() > stale_after:
+            state = "unknown"
+        elif w["down_alert"]:
+            state = "down"
+        elif w["last_up"]:
+            state = "up"
+        else:
+            state = "failing"  # failed recently, but not yet N times in a row
+        rows.append({**w, "state": state, "mine": w["owner_id"] == user["id"]})
+    return {"websites": rows, "enabled": bool(settings.websites_file),
+            "limit": None if is_admin else settings.websites_per_user,
+            "summary": {s: sum(r["state"] == s for r in rows) for s in ("up", "failing", "down", "unknown")}}
+
+
+@app.get("/api/websites/{name}/history")
+def website_history(name: str = Path(..., max_length=64),
+                    minutes: int = Query(60, ge=5, le=1440),
+                    db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    site = db.get_website(name)
+    if site is None or not _can_see_website(user, site):
+        raise HTTPException(status_code=404, detail="Website not found.")
+    points = db.website_history(name, minutes)
+    return {"website": name, "minutes": minutes, "count": len(points), "points": points}
+
+
+@app.post("/api/websites", status_code=201)
+def add_website(body: WebsiteCreate, db: Database = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Any signed-in user can add a website to check. It belongs to them."""
+    if not settings.websites_file:
+        raise HTTPException(status_code=503, detail="Website checks are not available: WEBSITES_FILE is not set.")
+    is_admin = user["role"] == "admin"
+    if not is_admin:
+        reason = internal_url_reason(body.url)
+        if reason:
+            raise HTTPException(status_code=422, detail=f"This URL can't be checked: {reason}.")
+        if db.count_websites(user["id"]) >= settings.websites_per_user:
+            raise HTTPException(status_code=409, detail=f"You can check at most {settings.websites_per_user} "
+                                                        "websites. Remove one to add another.")
+    if db.get_host(body.name) is not None:
+        raise HTTPException(status_code=409, detail="That name is already used by a monitored server.")
+    site = db.add_website(body.name, body.url, user["id"], user["email"])
+    if site is None:
+        raise HTTPException(status_code=409, detail="That name is already taken, or you already check this URL.")
+    if not sync_websites(db):
+        db.delete_website(body.name)
+        raise HTTPException(status_code=500, detail="Could not update the websites file.")
+    db.add_audit(user["email"], "website_added", f"{body.name} ({body.url})")
+    return site
+
+
+@app.delete("/api/websites/{name}")
+def remove_website(name: str = Path(..., max_length=64), db: Database = Depends(get_db),
+                   user: dict = Depends(get_current_user)):
+    """Owners remove their own websites; admins can remove any."""
+    site = db.get_website(name)
+    if site is None or not _can_see_website(user, site):
+        raise HTTPException(status_code=404, detail="Website not found.")
+    db.delete_website(name)
+    sync_websites(db)
+    db.add_audit(user["email"], "website_removed", f"{name} ({site['url']})")
+    return {"deleted": name}
 
 
 @app.post("/api/admin/hosts", status_code=201)
@@ -571,6 +662,8 @@ def admin_delete_user(user_id: int, db: Database = Depends(get_db), admin: dict 
     if target["role"] == "admin" and target["is_active"] and db.count_active_admins() <= 1:
         raise HTTPException(status_code=400, detail="At least one active administrator must remain.")
     db.delete_user(user_id)
+    if settings.websites_file:
+        sync_websites(db)  # the user's websites were deleted with them (ON DELETE CASCADE)
     db.add_audit(admin["email"], "user_deleted", target["email"])
     return {"ok": True}
 

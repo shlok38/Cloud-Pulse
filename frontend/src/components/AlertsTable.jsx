@@ -54,7 +54,7 @@ export default function AlertsTable({ title = "Alerts", alerts, error, loading, 
                   <td>{METRIC_LABELS[a.metric] || a.metric}</td>
                   <td>{a.host}</td>
                   <td>{formatValue(a.trigger_value, a.unit)}</td>
-                  <td>{formatValue(a.threshold, a.unit)}</td>
+                  <td>{a.metric === "website_down" ? "—" : formatValue(a.threshold, a.unit)}</td>
                   <td>{formatValue(a.last_value, a.unit)}</td>
                   <td>{formatDateTime(a.triggered_at)}</td>
                   <td>

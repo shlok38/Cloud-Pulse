@@ -1,5 +1,6 @@
 """Data shapes shared by the Kafka consumer and the REST API."""
 
+import ipaddress
 import math
 import re
 from datetime import datetime, timezone
@@ -187,3 +188,87 @@ class HostCreate(BaseModel):
         if len(host) > 253 or not HOSTNAME_RE.match(host):
             raise ValueError("host must be an IPv4 address or a hostname, e.g. 192.168.1.20 or server1.local")
         return f"{host}:{int(port)}"
+
+
+# ---------- website checks ----------
+
+class WebsiteCreate(BaseModel):
+    """A website to check: a short name and an http(s) URL."""
+
+    name: str = Field(..., description="Short name, e.g. my-blog (lowercase letters, digits, hyphens)")
+    url: str = Field(..., description="Full URL, e.g. https://example.com")
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not HOST_NAME_RE.match(value):
+            raise ValueError("name must be 1-32 characters: lowercase letters, digits and hyphens, "
+                             "not starting or ending with a hyphen (e.g. my-blog)")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def check_url(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) > 2048:
+            raise ValueError("URL is too long (max 2048 characters)")
+        scheme, sep, rest = value.partition("://")
+        if not sep or scheme.lower() not in ("http", "https"):
+            raise ValueError("URL must start with http:// or https:// (e.g. https://example.com)")
+        host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in host:
+            raise ValueError("URLs with a username or password are not allowed")
+        hostname, _, port = host.rpartition(":") if host.count(":") == 1 else (host, "", "")
+        if port and (not port.isdigit() or not 1 <= int(port) <= 65535):
+            raise ValueError("port must be a number from 1 to 65535")
+        if not hostname or not HOSTNAME_RE.match(hostname.lower()):
+            raise ValueError("URL must contain a valid domain or IPv4 address")
+        if any(c.isspace() for c in value):
+            raise ValueError("URL must not contain spaces")
+        return f"{scheme.lower()}://{rest}"
+
+
+def internal_url_reason(url: str) -> str | None:
+    """Why a URL points at an internal address, or None if it looks public.
+
+    Regular users may only check public websites, so they cannot use the checker to probe
+    CloudPulse's own containers (postgres, kafka, backend...) or the local network. The check
+    is on the address as typed: a public name whose DNS points at a private IP is not caught,
+    which is acceptable for this demo but not a complete SSRF defence.
+    """
+    rest = url.partition("://")[2]
+    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    hostname = host.rpartition(":")[0] if host.count(":") == 1 else host
+    hostname = hostname.lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if not ip.is_global:
+            return "private, loopback and local-network IP addresses are not allowed"
+        return None
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+        return "local hostnames are not allowed"
+    if "." not in hostname:
+        return "use a full domain name such as example.com (internal service names are not allowed)"
+    return None
+
+
+class WebsiteCheckEvent(BaseModel):
+    """One message on the Kafka topic cloudpulse.checks (produced by the collector)."""
+
+    event_id: UUID
+    website: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=1, max_length=2048)
+    up: bool
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    response_ms: float | None = Field(default=None, ge=0)
+    error: str | None = Field(default=None, max_length=300)
+    checked_at: datetime
+
+    @field_validator("checked_at")
+    @classmethod
+    def to_utc(cls, v: datetime) -> datetime:
+        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)

@@ -156,3 +156,37 @@ CREATE TABLE IF NOT EXISTS hosts (
 );
 INSERT INTO hosts (name, address, builtin) VALUES ('docker-host', 'node-exporter:9100', TRUE)
 ON CONFLICT DO NOTHING;
+
+-- ---------- Website (URL) checks ----------
+-- Websites to check. The backend writes them to websites.json on the shared volume; the
+-- collector checks each URL every 30 s and publishes the result to Kafka topic cloudpulse.checks.
+CREATE TABLE IF NOT EXISTS websites (
+    id         BIGSERIAL PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    url        TEXT NOT NULL UNIQUE,
+    created_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Each website belongs to the user who added it (owner_id). Users see and get emails only for
+-- their own websites; admins see all. Two users may check the same URL, so the URL is unique
+-- per owner instead of globally.
+ALTER TABLE websites ADD COLUMN IF NOT EXISTS owner_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
+UPDATE websites w SET owner_id = u.id FROM users u
+WHERE w.owner_id IS NULL AND lower(u.email) = lower(w.created_by);
+ALTER TABLE websites DROP CONSTRAINT IF EXISTS websites_url_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_websites_owner_url ON websites (owner_id, url);
+
+-- One row per check result consumed from Kafka. UNIQUE event_id makes re-delivery harmless.
+CREATE TABLE IF NOT EXISTS website_checks (
+    id          BIGSERIAL PRIMARY KEY,
+    event_id    UUID NOT NULL UNIQUE,
+    website     TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    up          BOOLEAN NOT NULL,
+    status_code INTEGER,
+    response_ms DOUBLE PRECISION,
+    error       TEXT,
+    checked_at  TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_website_checks_site_time ON website_checks (website, checked_at DESC);

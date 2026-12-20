@@ -23,22 +23,33 @@ def targets_document(hosts: list[dict]) -> list[dict]:
             for h in sorted(hosts, key=lambda h: h["name"]) if not h.get("builtin")]
 
 
-def write_targets_file(path: str, hosts: list[dict]) -> bool:
-    """Atomically replace the targets file (Prometheus never sees a half-written file)."""
+def write_json_file(path: str, document) -> bool:
+    """Atomically replace a JSON file (readers never see a half-written file)."""
     if not path:
         return False
     target = Path(path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".hosts-", suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-", suffix=".part")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(targets_document(hosts), fh, indent=2)
-        os.chmod(tmp, 0o644)  # Prometheus runs as a different user and must be able to read it
+            json.dump(document, fh, indent=2)
+        os.chmod(tmp, 0o644)  # Prometheus / the collector run as other users and must read it
         os.replace(tmp, target)
         return True
     except OSError as exc:
-        log.error("Could not write Prometheus targets file %s: %s", path, exc)
+        log.error("Could not write %s: %s", path, exc)
         return False
+
+
+def write_targets_file(path: str, hosts: list[dict]) -> bool:
+    """Prometheus targets file for the monitored servers."""
+    return write_json_file(path, targets_document(hosts))
+
+
+def write_websites_file(path: str, websites: list[dict]) -> bool:
+    """Website list for the collector's checker: [{"name", "url"}]."""
+    return write_json_file(path, [{"name": w["name"], "url": w["url"]}
+                                  for w in sorted(websites, key=lambda w: w["name"])])
 
 
 def fetch_scrape_health(prometheus_url: str, timeout: float = 2.0) -> dict[str, dict]:

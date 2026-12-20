@@ -17,7 +17,8 @@ scrape_configs:
     file_sd_configs:
       # Servers added in the website (Admin -> Hosts). The backend writes this file and
       # Prometheus re-reads it automatically; no restart needed.
-      - files: ["/etc/prometheus/targets/*.json"]
+      # (Only hosts.json: the same folder also holds websites.json for the collector.)
+      - files: ["/etc/prometheus/targets/hosts.json"]
         refresh_interval: 10s
 
   # Optional: only reachable when started with `--profile extras`.

@@ -44,8 +44,31 @@ def _one_line(text: str) -> str:
     return " ".join(str(text).split())
 
 
+def build_website_down_email(*, website: str, message: str, status_code: float, triggered_at,
+                             base_url: str) -> tuple[str, str]:
+    subject = _one_line(f"[CloudPulse] DOWN: website {website}")
+    body = "\n".join([
+        f"Website {website} is DOWN",
+        "",
+        message or f"Website {website} is not reachable.",
+        "",
+        f"Website:    {website}",
+        f"HTTP code:  {int(status_code) if status_code else 'no response'}",
+        f"Since:      {triggered_at:%Y-%m-%d %H:%M:%S} UTC",
+        "",
+        f"View websites: {base_url}/app/websites",
+        "",
+        "You receive this because email alerts are turned on for your CloudPulse account.",
+        f"Change it in Settings: {base_url}/app/settings",
+    ])
+    return subject, body
+
+
 def build_alert_email(*, host: str, metric: str, severity: str, value: float, threshold: float,
-                      unit: str, triggered_at, base_url: str) -> tuple[str, str]:
+                      unit: str, triggered_at, base_url: str, message: str = "") -> tuple[str, str]:
+    if metric == "website_down":
+        return build_website_down_email(website=host, message=message, status_code=value,
+                                        triggered_at=triggered_at, base_url=base_url)
     label = METRIC_LABELS.get(metric, metric)
     subject = _one_line(f"[CloudPulse] {severity.upper()}: {label} on {host} is {format_value(value, unit)}")
     body = "\n".join([

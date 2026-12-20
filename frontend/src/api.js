@@ -64,6 +64,9 @@ export const api = {
   alerts: (status = "all", limit = 20, host) =>
     request(`/api/alerts?status=${status}&limit=${limit}${host ? `&host=${encodeURIComponent(host)}` : ""}`),
   hosts: () => request("/api/hosts"),
+  websites: () => request("/api/websites"),
+  websiteHistory: (name, minutes = 60) =>
+    request(`/api/websites/${encodeURIComponent(name)}/history?minutes=${minutes}`),
   thresholds: () => request("/api/thresholds"),
   updateThreshold: (metric, warning, critical) =>
     request(`/api/thresholds/${encodeURIComponent(metric)}`, json("PUT", { warning, critical })),
@@ -75,5 +78,7 @@ export const api = {
   audit: (limit = 100) => request(`/api/admin/audit?limit=${limit}`),
   system: () => request("/api/admin/system"),
   addHost: (name, address) => request("/api/admin/hosts", json("POST", { name, address })),
+  addWebsite: (name, url) => request("/api/websites", json("POST", { name, url })),
+  removeWebsite: (name) => request(`/api/websites/${encodeURIComponent(name)}`, { method: "DELETE" }),
   removeHost: (name) => request(`/api/admin/hosts/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

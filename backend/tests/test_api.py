@@ -65,8 +65,9 @@ class FakeDB:
         self.history_args = (metric, minutes, limit, host)
         return []
 
-    def list_alerts(self, status, limit, host=None):
+    def list_alerts(self, status, limit, host=None, viewer_id=None):
         self._check()
+        self.alerts_viewer = viewer_id
         return []
 
     def add_audit(self, actor, action, detail=""):

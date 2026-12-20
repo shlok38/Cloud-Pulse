@@ -1,4 +1,8 @@
-"""Background thread that reads metric events from Kafka and stores them in PostgreSQL.
+"""Background thread that reads events from Kafka and stores them in PostgreSQL.
+
+It subscribes to two topics with one consumer group (cloudpulse-backend):
+  * cloudpulse.metrics - server metrics from the collector  -> table metrics (+ alerts)
+  * cloudpulse.checks  - website check results               -> table website_checks (+ alerts)
 
 Offsets are committed only AFTER the database write succeeds ("at-least-once").
 If the same event is delivered twice, the UNIQUE event_id makes the second insert a no-op.
@@ -14,16 +18,17 @@ from confluent_kafka import Consumer, KafkaError
 from pydantic import ValidationError
 
 from .db import Database
-from .models import MetricEvent
+from .models import MetricEvent, WebsiteCheckEvent
 
 log = logging.getLogger("cloudpulse.consumer")
 
 
 class MetricConsumer(threading.Thread):
-    def __init__(self, db: Database, bootstrap: str, topic: str, group: str):
+    def __init__(self, db: Database, bootstrap: str, topic: str, group: str, checks_topic: str | None = None):
         super().__init__(name="kafka-consumer", daemon=True)
         self.db = db
         self.topic = topic
+        self.checks_topic = checks_topic
         self.config = {
             "bootstrap.servers": bootstrap,
             "group.id": group,
@@ -37,6 +42,7 @@ class MetricConsumer(threading.Thread):
             "messages_consumed": 0,
             "messages_stored": 0,
             "messages_invalid": 0,
+            "checks_stored": 0,
             "last_message_at": None,
             "last_error": None,
         }
@@ -53,8 +59,9 @@ class MetricConsumer(threading.Thread):
             consumer = None
             try:
                 consumer = Consumer(self.config)
-                consumer.subscribe([self.topic])
-                log.info("Subscribed to Kafka topic '%s'", self.topic)
+                topics = [self.topic] + ([self.checks_topic] if self.checks_topic else [])
+                consumer.subscribe(topics)
+                log.info("Subscribed to Kafka topic(s) %s", ", ".join(topics))
                 self._poll_loop(consumer)
             except Exception as exc:  # noqa: BLE001 - never let the thread die
                 self.stats["connected"] = False
@@ -89,8 +96,10 @@ class MetricConsumer(threading.Thread):
             self.stats["messages_consumed"] += 1
             self.stats["last_message_at"] = datetime.now(timezone.utc).isoformat()
 
+            is_check = self.checks_topic is not None and msg.topic() == self.checks_topic
             try:
-                event = MetricEvent.model_validate(json.loads(msg.value()))
+                model = WebsiteCheckEvent if is_check else MetricEvent
+                event = model.model_validate(json.loads(msg.value()))
             except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValidationError) as exc:
                 self.stats["messages_invalid"] += 1
                 log.warning("Skipping invalid message at offset %s: %s", msg.offset(), exc)
@@ -100,12 +109,19 @@ class MetricConsumer(threading.Thread):
             # Retry the same message until the database accepts it; do not skip data.
             while not self._stop_event.is_set():
                 try:
-                    result = self.db.store_event(event)
+                    if is_check:
+                        result = self.db.store_check(event)
+                        if result["inserted"]:
+                            self.stats["checks_stored"] += 1
+                        if result["alert"]:
+                            log.info("ALERT opened: website %s is down (%s)", event.website, event.error)
+                    else:
+                        result = self.db.store_event(event)
+                        if result["inserted"]:
+                            self.stats["messages_stored"] += 1
+                        if result["alert"]:
+                            log.info("ALERT opened: %s %s=%s", result["alert"], event.metric, event.value)
                     self.stats["last_error"] = None  # healthy again
-                    if result["inserted"]:
-                        self.stats["messages_stored"] += 1
-                    if result["alert"]:
-                        log.info("ALERT opened: %s %s=%s", result["alert"], event.metric, event.value)
                     break
                 except Exception as exc:  # noqa: BLE001
                     self.stats["last_error"] = f"database: {exc}"

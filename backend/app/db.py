@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from .alerting import classify, confirmed_level, plan_alert_action
-from .models import MetricEvent
+from .models import MetricEvent, WebsiteCheckEvent
 from .notifications import build_alert_email
 
 log = logging.getLogger("cloudpulse.db")
@@ -174,7 +174,7 @@ class Database:
         subject, body = build_alert_email(
             host=alert["host"], metric=alert["metric"], severity=alert["severity"],
             value=alert["trigger_value"], threshold=alert["threshold"], unit=alert["unit"],
-            triggered_at=alert["triggered_at"], base_url=self.app_base_url)
+            triggered_at=alert["triggered_at"], base_url=self.app_base_url, message=alert.get("message") or "")
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             cur = conn.execute(
                 """
@@ -184,6 +184,8 @@ class Database:
                 FROM users u
                 WHERE u.is_active AND u.email_alerts
                   AND (u.alert_min_severity = 'warning' OR %(severity)s = 'critical')
+                  AND (%(metric)s <> 'website_down'
+                       OR u.id = (SELECT w.owner_id FROM websites w WHERE w.name = %(host)s))
                   AND NOT EXISTS (
                       SELECT 1 FROM notifications n
                       WHERE n.user_id = u.id AND n.kind = 'alert' AND n.host = %(host)s
@@ -258,16 +260,22 @@ class Database:
                 {"metric": metric, "minutes": minutes, "limit": limit, "host": host},
             ).fetchall()
 
-    def list_alerts(self, status: str, limit: int, host: str | None = None) -> list[dict]:
+    def list_alerts(self, status: str, limit: int, host: str | None = None,
+                    viewer_id: int | None = None) -> list[dict]:
+        """Alerts, newest first. With viewer_id (a non-admin user), website-down alerts are
+        limited to websites that user owns; server alerts are visible to everyone."""
         with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
             return conn.execute(
                 """
-                SELECT * FROM alerts
-                WHERE (%(status)s = 'all' OR status = %(status)s)
-                  AND (%(host)s::text IS NULL OR host = %(host)s)
-                ORDER BY triggered_at DESC, id DESC LIMIT %(limit)s
+                SELECT * FROM alerts a
+                WHERE (%(status)s = 'all' OR a.status = %(status)s)
+                  AND (%(host)s::text IS NULL OR a.host = %(host)s)
+                  AND (%(viewer)s::bigint IS NULL OR a.metric <> 'website_down'
+                       OR EXISTS (SELECT 1 FROM websites w
+                                  WHERE w.name = a.host AND w.owner_id = %(viewer)s))
+                ORDER BY a.triggered_at DESC, a.id DESC LIMIT %(limit)s
                 """,
-                {"status": status, "host": host, "limit": limit},
+                {"status": status, "host": host, "limit": limit, "viewer": viewer_id},
             ).fetchall()
 
     def get_thresholds(self) -> list[dict]:
@@ -540,6 +548,156 @@ class Database:
                 """
                 UPDATE alerts SET status = 'resolved', resolved_at = now()
                 WHERE host = %s AND status = 'active'
+                """,
+                (name,),
+            )
+            return True
+
+    # ---------- website checks ----------
+
+    def store_check(self, event: WebsiteCheckEvent) -> dict:
+        """Insert one website check and open/resolve the "website down" alert, in one transaction.
+
+        A website counts as DOWN only after the last N checks (ALERT_CONFIRM_COUNT) all failed,
+        and as recovered only after N successful checks, like the metric alerts.
+        Returns {"inserted": bool, "alert": "critical"|None}.
+        """
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute(
+                """
+                INSERT INTO website_checks (event_id, website, url, up, status_code, response_ms, error, checked_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id) DO NOTHING
+                RETURNING id
+                """,
+                (event.event_id, event.website, event.url, event.up, event.status_code, event.response_ms,
+                 event.error, event.checked_at),
+            ).fetchone()
+            if row is None:
+                return {"inserted": False, "alert": None}
+            registered = conn.execute("SELECT 1 FROM websites WHERE name = %s", (event.website,)).fetchone()
+            if registered is None:
+                return {"inserted": True, "alert": None}  # removed meanwhile: keep the data, no alerts
+
+            recent = conn.execute(
+                "SELECT up FROM website_checks WHERE website = %s ORDER BY checked_at DESC, id DESC LIMIT %s",
+                (event.website, self.alert_confirm_count),
+            ).fetchall()
+            levels = ["ok" if r["up"] else "critical" for r in recent]
+            active = conn.execute(
+                """
+                SELECT id, severity FROM alerts
+                WHERE host = %s AND metric = 'website_down' AND status = 'active'
+                FOR UPDATE
+                """,
+                (event.website,),
+            ).fetchone()
+            active_severity = active["severity"] if active else None
+            action = plan_alert_action(active_severity,
+                                       confirmed_level(active_severity, levels, self.alert_confirm_count))
+            value = float(event.status_code or 0)
+            if action.update_existing:
+                conn.execute("UPDATE alerts SET last_value = %s, last_seen_at = %s WHERE id = %s",
+                             (value, event.checked_at, active["id"]))
+            if action.resolve_existing:
+                conn.execute(
+                    """
+                    UPDATE alerts SET status = 'resolved', resolved_at = %s, last_value = %s, last_seen_at = %s
+                    WHERE id = %s
+                    """,
+                    (event.checked_at, value, event.checked_at, active["id"]),
+                )
+            if action.open_new:
+                reason = event.error or "not reachable"
+                message = f"Website {event.website} ({event.url}) is DOWN: {reason}"
+                conn.execute(
+                    """
+                    INSERT INTO alerts (host, metric, severity, threshold, trigger_value, last_value,
+                                        unit, message, triggered_at, last_seen_at)
+                    VALUES (%s, 'website_down', 'critical', 0, %s, %s, 'status', %s, %s, %s)
+                    """,
+                    (event.website, value, value, message, event.checked_at, event.checked_at),
+                )
+            return {"inserted": True, "alert": action.open_new}
+
+    def list_websites(self, owner_id: int | None = None) -> list[dict]:
+        """Websites with their latest check, 24 h uptime, 1 h average response time and alert state.
+
+        owner_id limits the list to one user's websites; None returns all (admins, checker file).
+        """
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT w.id, w.name, w.url, w.owner_id, w.created_by, w.created_at,
+                       last.up AS last_up, last.status_code AS last_status_code,
+                       last.response_ms AS last_response_ms, last.error AS last_error,
+                       last.checked_at AS last_checked_at,
+                       stats.uptime_24h, stats.checks_24h, recent.avg_response_ms_1h,
+                       EXISTS (SELECT 1 FROM alerts a WHERE a.host = w.name AND a.metric = 'website_down'
+                               AND a.status = 'active') AS down_alert
+                FROM websites w
+                LEFT JOIN LATERAL (
+                    SELECT up, status_code, response_ms, error, checked_at FROM website_checks c
+                    WHERE c.website = w.name ORDER BY checked_at DESC, id DESC LIMIT 1) last ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT round(100.0 * avg(up::int), 2)::float AS uptime_24h, count(*) AS checks_24h
+                    FROM website_checks c
+                    WHERE c.website = w.name AND checked_at >= now() - interval '24 hours') stats ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT round(avg(response_ms)::numeric, 1)::float AS avg_response_ms_1h
+                    FROM website_checks c
+                    WHERE c.website = w.name AND up AND checked_at >= now() - interval '1 hour') recent ON TRUE
+                WHERE %(owner)s::bigint IS NULL OR w.owner_id = %(owner)s
+                ORDER BY w.name
+                """,
+                {"owner": owner_id},
+            ).fetchall()
+
+    def website_history(self, name: str, minutes: int, limit: int = 2000) -> list[dict]:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                SELECT up, status_code, response_ms, error, checked_at FROM (
+                    SELECT up, status_code, response_ms, error, checked_at FROM website_checks
+                    WHERE website = %s AND checked_at >= now() - make_interval(mins => %s)
+                    ORDER BY checked_at DESC LIMIT %s) recent
+                ORDER BY checked_at ASC
+                """,
+                (name, minutes, limit),
+            ).fetchall()
+
+    def add_website(self, name: str, url: str, owner_id: int, created_by: str) -> dict | None:
+        """Insert a website; None if the name is taken or this owner already checks this URL."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute(
+                """
+                INSERT INTO websites (name, url, owner_id, created_by) VALUES (%s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+                RETURNING id, name, url, owner_id, created_by, created_at
+                """,
+                (name, url, owner_id, created_by),
+            ).fetchone()
+
+    def get_website(self, name: str) -> dict | None:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute("SELECT id, name, url, owner_id FROM websites WHERE name = %s",
+                                (name,)).fetchone()
+
+    def count_websites(self, owner_id: int) -> int:
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn:
+            return conn.execute("SELECT count(*) AS n FROM websites WHERE owner_id = %s",
+                                (owner_id,)).fetchone()["n"]
+
+    def delete_website(self, name: str) -> bool:
+        """Remove a website and resolve its active alert. Check history is kept."""
+        with self.pool.connection(timeout=QUERY_TIMEOUT) as conn, conn.transaction():
+            row = conn.execute("DELETE FROM websites WHERE name = %s RETURNING id", (name,)).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                """
+                UPDATE alerts SET status = 'resolved', resolved_at = now()
+                WHERE host = %s AND metric = 'website_down' AND status = 'active'
                 """,
                 (name,),
             )

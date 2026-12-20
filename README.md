@@ -23,6 +23,7 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | REST API | FastAPI: health, status, history, alerts, thresholds (GET/PUT) |
 | Website | React + React Router: landing page, sign-in, sign-up, app shell with sidebar, light/dark theme, mobile layout |
 | Dashboard | Overall health, 4 current-value cards, 30-min history chart, active alerts, full alert history page; tabs to switch between servers |
+| Website checks | Any signed-in user adds their own URLs on the **Websites** page (up to 10; admins see all); the collector requests each one every 30 s and publishes the result to Kafka topic `cloudpulse.checks`; up/down status, response time, 24 h uptime, and a "website down" alert + email after 3 failed checks in a row |
 | Several servers | Admins add servers (name + Node Exporter address) in **Admin → Servers**; Prometheus picks them up from a targets file without a restart, and the collector reads every server |
 | Threshold alerts | Thresholds stored in PostgreSQL, editable by admins; state-based alerts without duplicates |
 | Accounts | Sign-up/sign-in with email + password **or Google** (OAuth 2.0 / OpenID Connect), bcrypt password hashes, JWT session in an HttpOnly cookie, roles `user` and `admin` |
@@ -30,7 +31,7 @@ with a public landing page, sign-up/sign-in, a monitoring dashboard and an admin
 | Flapping protection | An alert opens, escalates or closes only after 3 readings in a row agree (`ALERT_CONFIRM_COUNT`) |
 | Email alerts | Opt-in per user: alert emails over SMTP (real Gmail via App Password, or the bundled Mailpit test inbox), outbox table with retries, 15-min cooldown, test-email button |
 | Admin panel | Manage users (role, enable/disable, delete), edit thresholds, audit log, system status |
-| Tests + CI | 132 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
+| Tests + CI | 171 pytest tests, ruff lint, frontend build, end-to-end Docker smoke test (incl. login/role checks) in GitHub Actions |
 | Optional demos | Grafana + cAdvisor (Compose profile `extras`), Kubernetes manifests, AWS outline |
 
 **Intentionally out of scope:** password reset by email, email verification for password
@@ -61,6 +62,8 @@ flowchart LR
     B -->|new alerts, via outbox<br/>topic cloudpulse.alerts| K
     K -->|consumer group<br/>cloudpulse-notifier| NT[Notifier<br/>Python]
     NT -->|queue + send| M[SMTP: Mailpit :8025<br/>or Gmail]
+    W((Websites)) -. HTTP check every 30s .- C
+    C -->|check results<br/>topic cloudpulse.checks| K
     P -. optional .-> G[Grafana :3001]
 ```
 
@@ -68,7 +71,7 @@ flowchart LR
 |---|---|
 | **Node Exporter** | Exposes host CPU, memory, filesystem and network counters. One runs in Compose (`docker-host`); more servers can be added. |
 | **Prometheus** | Scrapes every Node Exporter every 5 s and answers PromQL queries. Each target carries a `host` label. |
-| **Collector** (`collector/collector.py`) | Every 10 s runs 4 PromQL queries grouped `by (host)`, so one query returns a value for every server. Converts results to normalized events and publishes them to Kafka (key = host). It creates the topic at startup if it is missing. |
+| **Collector** (`collector/collector.py`) | Every 10 s runs 4 PromQL queries grouped `by (host)`, so one query returns a value for every server. Converts results to normalized events and publishes them to Kafka (key = host). A second thread requests every registered website every 30 s and publishes one check result per site to `cloudpulse.checks`. It creates the topics at startup if they are missing. |
 | **Kafka** | Durable event log that decouples producers from consumers. |
 | **Backend** (`backend/app`) | A background thread consumes events. It validates them, inserts each into `metrics`, and updates `alerts` in the same transaction, then commits the Kafka offset. It also serves the REST API. |
 | **Alert publisher** (`backend/app/alert_publisher.py`) | Thread in the backend. Sends alerts that are not yet published to the Kafka topic `cloudpulse.alerts`, waits for Kafka to confirm, then marks them published (transactional outbox, see below). |
@@ -181,7 +184,7 @@ project-final/
 │   │   ├── notifier.py          # separate notifier service (cloudpulse.alerts -> emails)
 │   │   ├── notifications.py     # email building and SMTP sending
 │   │   ├── google_oauth.py      # Sign in with Google (OAuth 2.0 / OpenID Connect)
-│   │   ├── hosts.py             # monitored servers: Prometheus targets file + scrape health
+│   │   ├── hosts.py             # shared config files (Prometheus targets, websites) + scrape health
 │   │   └── schema.sql           # tables (metrics, alerts, thresholds, users, audit_log)
 │   ├── Dockerfile
 │   ├── .dockerignore
@@ -192,6 +195,7 @@ project-final/
 │       ├── test_alerting.py     # alert rules incl. flapping protection
 │       ├── test_alert_events.py # outbox publisher + notifier consumer
 │       ├── test_hosts.py        # add/remove servers, targets file, per-host status
+│       ├── test_websites.py     # website validation, states, APIs, down email
 │       ├── test_notifications.py
 │       ├── test_google.py
 │       ├── test_models.py
@@ -404,6 +408,41 @@ CPU and memory match `docker-host`. It proves the add-a-server flow, not a secon
 Windows machines need `windows_exporter`, whose metric names differ; CloudPulse reads Node
 Exporter (Linux/macOS) metrics only.
 
+### Website checks (Websites page)
+
+Any signed-in user can add a website on the **Websites** page (name + `http://` or `https://`
+URL). Each website belongs to the user who added it:
+
+- Regular users see, remove and get emails for **only their own** websites, up to
+  `WEBSITES_PER_USER` (default 10). Admins see everyone's websites, with an Owner column, and can
+  remove any of them.
+- Two users may check the same URL; website **names** are unique across all users, because the
+  name labels the alert.
+- Regular users can only add **public** addresses. `localhost`, private/loopback/link-local IPs
+  (e.g. `192.168.x.x`, `169.254.169.254`), `.local` names and single-word names such as
+  `postgres` are refused, so the checker can't be used to probe CloudPulse's own containers or
+  your home network. This checks the address as typed; a public name whose DNS points to a
+  private IP is not caught, so it is a demo safeguard, not a complete SSRF defence.
+
+- Every 30 s (`WEBSITE_CHECK_INTERVAL_SECONDS`) the collector sends a GET request to each URL
+  (10 s timeout, redirects followed, only the status line is read).
+- **Up** = an HTTP status below 400. Anything else (4xx/5xx, timeout, DNS failure, refused
+  connection, bad TLS certificate) is a failed check, with the reason shown.
+- Results go to Kafka topic `cloudpulse.checks`; the backend stores them in `website_checks`.
+- After **3 failed checks in a row** (`ALERT_CONFIRM_COUNT`) a critical "Website down" alert
+  opens (state **Down**; a single failure only shows **Failing**). It closes after 3 good checks.
+  The alert goes through the same outbox → `cloudpulse.alerts` → notifier path, and the
+  website's **owner** gets a "[CloudPulse] DOWN: website …" email (if alert emails are on in
+  Settings). Other users don't see the alert.
+- The page shows status, HTTP code, response time (last and 1 h average), 24 h uptime, a bar of
+  recent checks, and a response-time chart. The Overview shows an up/down summary.
+
+The list of websites reaches the collector the same way servers reach Prometheus: the backend
+writes `websites.json` to the shared volume, and the collector re-reads it every cycle.
+Checks run from inside Docker, so `http://localhost` would mean the collector container itself.
+Admins may add internal URLs such as `http://frontend/` (the CloudPulse site; the smoke test
+uses this).
+
 ### Optional extras (Grafana + cAdvisor)
 
 ```bash
@@ -455,6 +494,10 @@ test user it created at the end.
 | `GET /api/auth/me` | signed in | The current user |
 | `GET /api/status?host=web-1` | signed in | Overall health (`healthy`/`warning`/`critical`/`unknown`) and latest value, level and staleness per metric. `host` is optional; `host_summary` gives the health of every server |
 | `GET /api/hosts` | signed in | Registered servers with Prometheus scrape health and whether data is arriving |
+| `GET /api/websites` | signed in | Your websites (admins: all) with state (`up`/`failing`/`down`/`unknown`), last check, 24 h uptime, average response time, plus a summary |
+| `GET /api/websites/{name}/history?minutes=60` | signed in | Check results, oldest first (`minutes` 5–1440) |
+| `POST /api/websites` | signed in | Body `{"name":"my-blog","url":"https://example.com"}` → 201, owned by you; 409 name taken / limit reached, 422 invalid or internal URL |
+| `DELETE /api/websites/{name}` | owner or admin | Stop checking a website (history is kept) |
 | `POST /api/admin/hosts` | admin | Body `{"name":"web-1","address":"192.168.1.20:9100"}` → 201; 409 if name/address used, 422 if invalid |
 | `DELETE /api/admin/hosts/{name}` | admin | Stop monitoring a server (the built-in `docker-host` can't be removed) |
 | `GET /api/metrics/latest` | signed in | Latest stored value per host + metric |
@@ -538,8 +581,8 @@ can also create CPU load: `docker run --rm -d --name burn alpine sh -c "yes > /d
 
 ### Unit tests and lint (no Docker needed)
 ```bash
-cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 123 tests
-cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 9 tests
+cd backend   && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 158 tests
+cd collector && pip install -r requirements-dev.txt && ruff check . && pytest -q   # 13 tests
 cd frontend  && npm ci && npm run build
 ```
 

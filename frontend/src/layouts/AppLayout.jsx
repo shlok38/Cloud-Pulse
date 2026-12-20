@@ -9,6 +9,7 @@ import { useLoader, usePolling } from "../hooks.js";
 const TITLES = {
   "/app": "Overview",
   "/app/alerts": "Alerts",
+  "/app/websites": "Websites",
   "/app/settings": "Settings",
   "/admin/users": "Users",
   "/admin/hosts": "Servers",
@@ -58,6 +59,7 @@ export default function AppLayout() {
             <span aria-hidden="true">◔</span> Alerts
             {activeCount > 0 && <span className="nav-count" title="Active alerts">{activeCount}</span>}
           </NavLink>
+          <NavLink to="/app/websites"><span aria-hidden="true">◎</span> Websites</NavLink>
 
           {isAdmin && (
             <>

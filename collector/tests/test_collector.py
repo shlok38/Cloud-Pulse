@@ -81,3 +81,53 @@ def test_simulated_source_reports_one_named_host():
     src = SimulatedSource(seed=2, host="lab-pc")
     hosts = src.read_hosts()
     assert list(hosts) == ["lab-pc"] and "cpu_percent" in hosts["lab-pc"]
+
+
+# ---------- website checks ----------
+import json  # noqa: E402
+
+import requests  # noqa: E402
+
+from collector import check_website, load_websites  # noqa: E402
+
+SITE = {"name": "example", "url": "https://example.com"}
+
+
+class FakeResponse:
+    def __init__(self, status):
+        self.status_code = status
+
+    def close(self):
+        pass
+
+
+def test_check_website_up():
+    ev = check_website(SITE, get=lambda url, **kw: FakeResponse(200))
+    assert ev["up"] is True and ev["status_code"] == 200 and ev["error"] is None
+    assert ev["website"] == "example" and ev["response_ms"] is not None
+
+
+def test_check_website_http_error_is_down():
+    ev = check_website(SITE, get=lambda url, **kw: FakeResponse(503))
+    assert ev["up"] is False and ev["status_code"] == 503 and ev["error"] == "HTTP 503"
+
+
+def test_check_website_connection_problems_are_down():
+    def boom(url, **kw):
+        raise requests.exceptions.ConnectTimeout("timed out")
+    ev = check_website(SITE, get=boom)
+    assert ev["up"] is False and ev["status_code"] is None and ev["response_ms"] is None
+    assert ev["error"] == "connection timed out"
+
+    def dns(url, **kw):
+        raise requests.exceptions.ConnectionError("Failed to resolve: NameResolutionError")
+    assert check_website(SITE, get=dns)["error"] == "domain name not found (DNS)"
+
+
+def test_load_websites(tmp_path):
+    path = tmp_path / "websites.json"
+    assert load_websites(str(path)) == []           # missing file
+    path.write_text("{broken")
+    assert load_websites(str(path)) == []           # broken JSON
+    path.write_text(json.dumps([SITE, {"name": "bad", "url": "ftp://x"}, {"url": "https://noname"}]))
+    assert load_websites(str(path)) == [SITE]       # invalid entries skipped

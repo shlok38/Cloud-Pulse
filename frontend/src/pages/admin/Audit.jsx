@@ -17,6 +17,8 @@ const ACTION_LABELS = {
   threshold_updated: "Threshold changed",
   host_added: "Server added",
   host_removed: "Server removed",
+  website_added: "Website added",
+  website_removed: "Website removed",
 };
 
 export default function Audit() {
